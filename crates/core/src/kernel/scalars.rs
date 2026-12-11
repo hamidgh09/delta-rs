@@ -64,6 +64,19 @@ pub trait ScalarExt: Sized {
     fn to_json(&self) -> Value;
 }
 
+/// Formats an unscaled decimal value with a positive scale, e.g. `-105` with scale 2 as `-1.05`.
+fn serialize_scaled_decimal(value: i128, scale: u8) -> String {
+    let scalar_multiple = 10_u128.pow(scale as u32);
+    let abs = value.unsigned_abs();
+    let sign = if value < 0 { "-" } else { "" };
+    format!(
+        "{sign}{}.{:0>scale$}",
+        abs / scalar_multiple,
+        abs % scalar_multiple,
+        scale = scale as usize
+    )
+}
+
 impl ScalarExt for Scalar {
     /// Serializes this scalar as a string.
     fn serialize(&self) -> String {
@@ -76,8 +89,25 @@ impl ScalarExt for Scalar {
             Self::Float(f) => f.to_string(),
             Self::Double(d) => d.to_string(),
             Self::Boolean(b) => if *b { "true" } else { "false" }.to_string(),
-            Self::TimestampNtz(ts) | Self::Timestamp(ts) => {
+            #[cfg(feature = "nanosecond-timestamps")]
+            Self::TimestampNanos(ts) => {
+                let ts = Utc.timestamp_nanos(*ts);
+                // Use the recommended ISO8601 representation.
+                ts.format("%Y-%m-%dT%H:%M:%S%.9fZ").to_string()
+            }
+            #[cfg(feature = "nanosecond-timestamps")]
+            Self::TimestampNanosNtz(ts) => {
+                let ts = Utc.timestamp_nanos(*ts);
+                ts.naive_utc().format("%Y-%m-%d %H:%M:%S%.9f").to_string()
+            }
+            Self::Timestamp(ts) => {
                 let ts = Utc.timestamp_micros(*ts).single().unwrap();
+                // Use the recommended ISO8601 representation with an explicit UTC offset.
+                ts.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()
+            }
+            Self::TimestampNtz(ts) => {
+                let ts = Utc.timestamp_micros(*ts).single().unwrap();
+                // Timestamp without timezone keeps the offset-less representation.
                 ts.format("%Y-%m-%d %H:%M:%S%.6f").to_string()
             }
             Self::Date(days) => {
@@ -86,20 +116,7 @@ impl ScalarExt for Scalar {
             }
             Self::Decimal(decimal) => match decimal.scale().cmp(&0) {
                 Ordering::Equal => decimal.bits().to_string(),
-                Ordering::Greater => {
-                    let scale = decimal.scale();
-                    let value = decimal.bits();
-                    let scalar_multiple = 10_i128.pow(scale as u32);
-                    let mut s = String::new();
-                    s.push_str((value / scalar_multiple).to_string().as_str());
-                    s.push('.');
-                    s.push_str(&format!(
-                        "{:0>scale$}",
-                        value % scalar_multiple,
-                        scale = scale as usize
-                    ));
-                    s
-                }
+                Ordering::Greater => serialize_scaled_decimal(decimal.bits(), decimal.scale()),
                 Ordering::Less => {
                     let mut s = decimal.bits().to_string();
                     for _ in 0..decimal.scale() {
@@ -113,6 +130,9 @@ impl ScalarExt for Scalar {
             Self::Struct(_) => self.to_string(),
             Self::Array(_) => self.to_string(),
             Self::Map(_) => self.to_string(),
+            Self::IntervalDayTime(_) | Self::IntervalYearMonth(_) => unimplemented!(
+                "Serialization of Interval* types is currently not undefined behavior"
+            ),
         }
     }
 
@@ -231,6 +251,16 @@ impl ScalarExt for Scalar {
                 .as_any()
                 .downcast_ref::<TimestampMicrosecondArray>()
                 .map(|v| checked(v, index, Self::Timestamp(v.value(index)))),
+            #[cfg(feature = "nanosecond-timestamps")]
+            Timestamp(TimeUnit::Nanosecond, Some(tz)) if tz.eq_ignore_ascii_case("utc") => arr
+                .as_any()
+                .downcast_ref::<TimestampNanosecondArray>()
+                .map(|v| checked(v, index, Self::TimestampNanos(v.value(index)))),
+            #[cfg(feature = "nanosecond-timestamps")]
+            Timestamp(TimeUnit::Nanosecond, None) => arr
+                .as_any()
+                .downcast_ref::<TimestampNanosecondArray>()
+                .map(|v| checked(v, index, Self::TimestampNanosNtz(v.value(index)))),
             Struct(fields) => {
                 let struct_fields = fields
                     .iter()
@@ -312,6 +342,17 @@ impl ScalarExt for Scalar {
             Self::Float(f) => Value::Number(serde_json::Number::from_f64(*f as f64).unwrap()),
             Self::Double(d) => Value::Number(serde_json::Number::from_f64(*d).unwrap()),
             Self::Boolean(b) => Value::Bool(*b),
+            #[cfg(feature = "nanosecond-timestamps")]
+            Self::TimestampNanos(ts) => {
+                let ts = Utc.timestamp_nanos(*ts);
+                // Use the recommended ISO8601 representation.
+                Value::String(ts.format("%Y-%m-%dT%H:%M:%S%.9fZ").to_string())
+            }
+            #[cfg(feature = "nanosecond-timestamps")]
+            Self::TimestampNanosNtz(ts) => {
+                let ts = Utc.timestamp_nanos(*ts);
+                Value::String(ts.naive_utc().format("%Y-%m-%d %H:%M:%S%.9f").to_string())
+            }
             Self::TimestampNtz(ts) | Self::Timestamp(ts) => {
                 let ts = Utc.timestamp_micros(*ts).single().unwrap();
                 Value::String(ts.format("%Y-%m-%d %H:%M:%S%.6f").to_string())
@@ -323,18 +364,7 @@ impl ScalarExt for Scalar {
             Self::Decimal(decimal) => match decimal.scale().cmp(&0) {
                 Ordering::Equal => Value::String(decimal.bits().to_string()),
                 Ordering::Greater => {
-                    let scale = decimal.scale();
-                    let value = decimal.bits();
-                    let scalar_multiple = 10_i128.pow(scale as u32);
-                    let mut s = String::new();
-                    s.push_str((value / scalar_multiple).to_string().as_str());
-                    s.push('.');
-                    s.push_str(&format!(
-                        "{:0>scale$}",
-                        value % scalar_multiple,
-                        scale = scale as usize
-                    ));
-                    Value::String(s)
+                    Value::String(serialize_scaled_decimal(decimal.bits(), decimal.scale()))
                 }
                 Ordering::Less => {
                     let mut s = decimal.bits().to_string();
@@ -369,6 +399,9 @@ impl ScalarExt for Scalar {
                 }
                 Value::Object(result)
             }
+            Self::IntervalDayTime(_) | Self::IntervalYearMonth(_) => unimplemented!(
+                "JSON serialization of Interval* types is currently not undefined behavior"
+            ),
         }
     }
 }
@@ -381,7 +414,7 @@ fn checked(arr: &dyn Array, idx: usize, val: Scalar) -> Scalar {
     }
 }
 
-fn create_escaped_binary_string(data: &[u8]) -> String {
+pub(crate) fn create_escaped_binary_string(data: &[u8]) -> String {
     let mut escaped_string = String::new();
     for &byte in data {
         // Convert each byte to its two-digit hexadecimal representation
@@ -448,10 +481,37 @@ mod tests {
         let timestamp_micros = 1672574400000000; // 2023-01-01 12:00:00 UTC
         let scalar = Scalar::Timestamp(timestamp_micros);
         let serialized = scalar.serialize();
-        assert!(serialized.starts_with("2023-01-01 12:00:00"));
+        // Timezone-aware timestamps use the recommended ISO8601 representation
+        // with an explicit UTC offset.
+        assert_eq!(serialized, "2023-01-01T12:00:00.000000Z");
 
+        // TIMESTAMP_NTZ keeps the offset-less representation.
         let scalar_ntz = Scalar::TimestampNtz(timestamp_micros);
-        assert_eq!(scalar.serialize(), scalar_ntz.serialize());
+        assert_eq!(scalar_ntz.serialize(), "2023-01-01 12:00:00.000000");
+
+        // The encoded form feeds hive-style partition directory names.
+        assert_eq!(
+            scalar.serialize_encoded(),
+            "2023-01-01T12%3A00%3A00.000000Z"
+        );
+    }
+
+    #[cfg(feature = "nanosecond-timestamps")]
+    #[test]
+    fn test_scalar_serialize_timestamp_nanos() {
+        let timestamp_nanos = 1672574400000000456; // 2023-01-01 12:00:00.000000456 UTC
+        let scalar = Scalar::TimestampNanos(timestamp_nanos);
+        let serialized = scalar.serialize();
+        assert_eq!(serialized, "2023-01-01T12:00:00.000000456Z");
+    }
+
+    #[cfg(feature = "nanosecond-timestamps")]
+    #[test]
+    fn test_scalar_serialize_timestamp_nanos_ntz() {
+        let timestamp_nanos = 1672574400000000456;
+        let scalar = Scalar::TimestampNanosNtz(timestamp_nanos);
+        let serialized = scalar.serialize();
+        assert_eq!(serialized, "2023-01-01 12:00:00.000000456");
     }
 
     #[test]
@@ -475,6 +535,18 @@ mod tests {
         // Test decimal with zero scale
         let decimal2 = Scalar::decimal(123, 10, 0).unwrap();
         assert_eq!(decimal2.serialize(), "123");
+
+        // Test negative decimals with positive scale
+        let decimal = Scalar::decimal(-12345, 10, 2).unwrap();
+        assert_eq!(decimal.serialize(), "-123.45");
+        let decimal = Scalar::decimal(-105, 10, 2).unwrap();
+        assert_eq!(decimal.serialize(), "-1.05");
+        let decimal = Scalar::decimal(-1, 10, 2).unwrap();
+        assert_eq!(decimal.serialize(), "-0.01");
+        assert_eq!(
+            decimal.to_json(),
+            serde_json::Value::String("-0.01".to_string())
+        );
     }
 
     #[test]
@@ -576,6 +648,31 @@ mod tests {
         assert!(scalar.is_null());
     }
 
+    #[cfg(feature = "nanosecond-timestamps")]
+    #[test]
+    fn test_scalar_from_array_timestamp_nanos() {
+        let array = TimestampNanosecondArray::from(vec![Some(1672574400000000456), None])
+            .with_timezone("UTC");
+
+        let scalar = Scalar::from_array(&array, 0).unwrap();
+        assert_eq!(scalar, Scalar::TimestampNanos(1672574400000000456));
+
+        let scalar = Scalar::from_array(&array, 1).unwrap();
+        assert!(scalar.is_null());
+    }
+
+    #[cfg(feature = "nanosecond-timestamps")]
+    #[test]
+    fn test_scalar_from_array_timestamp_nanos_ntz() {
+        let array = TimestampNanosecondArray::from(vec![Some(1672574400000000456), None]);
+
+        let scalar = Scalar::from_array(&array, 0).unwrap();
+        assert_eq!(scalar, Scalar::TimestampNanosNtz(1672574400000000456));
+
+        let scalar = Scalar::from_array(&array, 1).unwrap();
+        assert!(scalar.is_null());
+    }
+
     #[test]
     fn test_scalar_from_array_date() {
         let array = Date32Array::from(vec![Some(19358), None]); // 2023-01-01
@@ -635,6 +732,45 @@ mod tests {
         match json_val {
             serde_json::Value::String(s) => {
                 assert!(s.starts_with("2023-01-01 12:00:00"));
+            }
+            _ => panic!("Expected string value for timestamp"),
+        }
+    }
+
+    #[cfg(feature = "nanosecond-timestamps")]
+    #[test]
+    fn test_scalar_to_json_timestamp_nanos() {
+        let timestamp_nanos = 1672574400000000000; // 2023-01-01 12:00:00 UTC
+        let scalar = Scalar::TimestampNanos(timestamp_nanos);
+        let json_val = scalar.to_json();
+
+        match json_val {
+            serde_json::Value::String(s) => {
+                assert_eq!(s, "2023-01-01T12:00:00.000000000Z");
+            }
+            _ => panic!("Expected string value for timestamp"),
+        }
+        let scalar = Scalar::TimestampNanos(timestamp_nanos + 123);
+        let json_val = scalar.to_json();
+
+        match json_val {
+            serde_json::Value::String(s) => {
+                assert_eq!(s, "2023-01-01T12:00:00.000000123Z");
+            }
+            _ => panic!("Expected string value for timestamp"),
+        }
+    }
+
+    #[cfg(feature = "nanosecond-timestamps")]
+    #[test]
+    fn test_scalar_to_json_timestamp_nanos_ntz() {
+        let timestamp_nanos = 1672574400000000123;
+        let scalar = Scalar::TimestampNanosNtz(timestamp_nanos);
+        let json_val = scalar.to_json();
+
+        match json_val {
+            serde_json::Value::String(s) => {
+                assert_eq!(s, "2023-01-01 12:00:00.000000123");
             }
             _ => panic!("Expected string value for timestamp"),
         }

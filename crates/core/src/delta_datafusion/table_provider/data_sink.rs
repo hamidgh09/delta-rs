@@ -1,4 +1,4 @@
-use std::{any::Any, fmt, sync::Arc};
+use std::{fmt, sync::Arc};
 
 use arrow_schema::SchemaRef;
 use datafusion::{
@@ -16,12 +16,12 @@ use itertools::Itertools as _;
 
 use crate::{
     cast_record_batch,
-    delta_datafusion::DataFusionMixins as _,
+    datafile::{DeltaWriterProperties, writer::WriterConfig},
+    delta_datafusion::{ColumnMappingState, DataFusionMixins as _},
     kernel::{Action, EagerSnapshot, transaction::CommitBuilder},
-    logstore::LogStoreRef,
-    operations::write::writer::{DeltaWriter, WriterConfig},
+    logstore::{LogStoreRef, with_operation},
+    operations::write::execution::write_streams,
     protocol::{DeltaOperation, SaveMode},
-    table::config::TablePropertiesExt as _,
 };
 
 /// DataSink implementation for delta lake
@@ -89,10 +89,6 @@ impl DeltaDataSink {
 /// to write the data to the delta table
 #[async_trait::async_trait]
 impl DataSink for DeltaDataSink {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics.clone_inner())
     }
@@ -103,79 +99,111 @@ impl DataSink for DeltaDataSink {
 
     /// Write the data to the delta table
     /// This is used for insert into operation
+    ///
+    /// The whole insert runs inside one operation scope, so that on an isolating backend the
+    /// data files and the commit land on the same isolated write target.
     async fn write_all(
         &self,
         data: SendableRecordBatchStream,
         _context: &Arc<TaskContext>,
     ) -> datafusion::common::Result<u64> {
+        with_operation(&self.log_store, |log_store| async move {
+            self.write_all_with(log_store, data).await
+        })
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))
+    }
+}
+
+impl DeltaDataSink {
+    async fn write_all_with(
+        &self,
+        log_store: LogStoreRef,
+        data: SendableRecordBatchStream,
+    ) -> crate::DeltaResult<u64> {
         let target_schema = self.snapshot.input_schema();
-        let table_props = self.snapshot.table_configuration().table_properties();
 
-        let mut stream = self.create_converted_stream(data, target_schema.clone());
-        let partition_columns = self.snapshot.metadata().partition_columns();
-        let object_store = self.log_store.object_store(None);
+        let stream = self.create_converted_stream(data, target_schema.clone());
+        let logical_partition_columns = self.snapshot.metadata().partition_columns();
+        let object_store = log_store.object_store();
         let total_rows_metric = MetricBuilder::new(&self.metrics).counter("total_rows", 0);
-        let config = WriterConfig::new(
-            self.snapshot.read_schema(),
-            partition_columns.clone(),
-            None,
-            Some(table_props.target_file_size().get() as usize),
-            None,
-            table_props.num_indexed_cols(),
-            table_props
-                .data_skipping_stats_columns
-                .as_ref()
-                .map(|c| c.iter().map(|c| c.to_string()).collect_vec()),
-        );
+        let stream = {
+            let metric = total_rows_metric.clone();
+            Box::pin(RecordBatchStreamAdapter::new(
+                target_schema.clone(),
+                stream.map(move |batch_result| {
+                    if let Ok(ref batch) = batch_result {
+                        metric.add(batch.num_rows());
+                    }
+                    batch_result
+                }),
+            )) as SendableRecordBatchStream
+        };
+        let column_mapping =
+            ColumnMappingState::from_table_config(self.snapshot.table_configuration());
+        let props = DeltaWriterProperties::default()
+            .apply_table_defaults(self.snapshot.table_configuration());
+        let (stream, table_schema, physical_partition_columns, random_prefix_length) =
+            match &column_mapping {
+                None => (
+                    stream,
+                    self.snapshot.read_schema(),
+                    logical_partition_columns.to_vec(),
+                    None,
+                ),
+                Some(state) => {
+                    let physical_schema = state.physical_schema(&self.snapshot.read_schema());
+                    let physical_partition_columns =
+                        state.physical_partition_columns(logical_partition_columns)?;
+                    let prefix_length = state.random_prefix_length();
+                    let state = state.clone();
+                    let stream: SendableRecordBatchStream =
+                        Box::pin(RecordBatchStreamAdapter::new(
+                            physical_schema.clone(),
+                            stream.map(move |batch| {
+                                batch.and_then(|batch| state.transform_batch(&batch))
+                            }),
+                        ));
+                    (
+                        stream,
+                        physical_schema,
+                        physical_partition_columns,
+                        Some(prefix_length),
+                    )
+                }
+            };
+        let config = WriterConfig::new(table_schema, physical_partition_columns, props)
+            .with_random_prefix_length(random_prefix_length);
 
-        let mut writer = DeltaWriter::new(object_store, config);
-        let mut total_rows = 0u64;
+        let (adds, write_metrics) = write_streams(vec![stream], object_store, config).await?;
+        let total_rows = write_metrics.rows_written;
 
-        while let Some(batch_result) = stream.next().await {
-            let batch = batch_result?;
-            let batch_rows = batch.num_rows() as u64;
-            total_rows += batch_rows;
-            total_rows_metric.add(batch_rows as usize);
-            writer
-                .write(&batch)
-                .await
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        }
-
-        let mut actions = writer
-            .close()
-            .await
-            .map_err(|e| DataFusionError::External(Box::new(e)))?
-            .into_iter()
-            .map(Action::Add)
-            .collect_vec();
+        let mut actions = adds.into_iter().map(Action::Add).collect_vec();
 
         if self.save_mode == SaveMode::Overwrite {
             actions.extend(
                 self.snapshot
-                    .file_views(&self.log_store, None)
+                    .file_views(&log_store, None)
                     .map_ok(|f| Action::Remove(f.remove_action(true)))
                     .try_collect::<Vec<_>>()
-                    .await
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?,
+                    .await?,
             );
         };
 
         let operation = DeltaOperation::Write {
             mode: self.save_mode,
-            partition_by: if partition_columns.is_empty() {
+            partition_by: if logical_partition_columns.is_empty() {
                 None
             } else {
-                Some(partition_columns.clone())
+                Some(logical_partition_columns.to_vec())
             },
             predicate: None,
         };
 
         CommitBuilder::default()
             .with_actions(actions)
-            .build(Some(&self.snapshot), self.log_store.clone(), operation)
-            .await
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            .build(Some(&self.snapshot), log_store, operation)
+            .await?;
 
         Ok(total_rows)
     }

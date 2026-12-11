@@ -30,6 +30,7 @@ See the [user guide](https://delta-io.github.io/delta-rs/usage/installation/) fo
 | 1.1.2-post2    | 1.0.3             | 3.2.0.18                            |
 | 1.4.0          | 1.1.0             | 3.2.0.18-EE-RC1                     |
 | 1.4.0-post1    | 1.1.1             | >= 3.2.0.18-EE-RC1 < 3.4.4.0-EE-RC0 |
+| 1.7.0          | 1.3.0             | >= 3.4.3.5-EE-RC0                   |
 
 ## Installation
 
@@ -39,7 +40,7 @@ pip install hops-deltalake
 ```
 
 NOTE: official binary wheels are linked against openssl statically for remote
-objection store communication. Please file Github issue to request for critical
+object store communication. Please file a Github issue to request a critical
 openssl upgrade.
 
 ## Tracing and Observability
@@ -76,14 +77,15 @@ unreleased features. Or maybe you want to tweak the optimization of the Rust cod
 
 To compile the package, you will need the Rust compiler and [maturin](https://github.com/PyO3/maturin):
 
-````sh
+```sh
 curl https://sh.rustup.rs -sSf | sh -s
+```
 
 Then you can build wheels for your own platform like so:
 
 ```sh
 uvx maturin build --release --out wheels
-````
+```
 
 Note:
 

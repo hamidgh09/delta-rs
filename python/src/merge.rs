@@ -1,11 +1,12 @@
 use deltalake::arrow::datatypes::Schema as ArrowSchema;
+use deltalake::datafile::properties::DEFAULT_PARQUET_PROPERTIES;
 use deltalake::datafusion::catalog::TableProvider;
 use deltalake::datafusion::datasource::MemTable;
 use deltalake::datafusion::physical_plan::memory::LazyBatchGenerator;
 use deltalake::delta_datafusion::create_session;
+use deltalake::delta_datafusion::create_session_state_with_spill_config;
 use deltalake::kernel::EagerSnapshot;
 use deltalake::logstore::LogStoreRef;
-use deltalake::operations::CustomExecuteHandler;
 use deltalake::operations::merge::MergeBuilder;
 use deltalake::{DeltaResult, DeltaTable, DeltaTableError};
 use parking_lot::RwLock;
@@ -49,10 +50,11 @@ impl PyMergeBuilder {
         merge_schema: bool,
         safe_cast: bool,
         streamed_exec: bool,
+        max_spill_size: Option<usize>,
+        max_temp_directory_size: Option<u64>,
         writer_properties: Option<PyWriterProperties>,
         post_commithook_properties: Option<PyPostCommitHookProperties>,
         commit_properties: Option<PyCommitProperties>,
-        custom_execute_handler: Option<Arc<dyn CustomExecuteHandler>>,
     ) -> DeltaResult<Self> {
         let ctx = create_session().into_inner();
 
@@ -83,6 +85,12 @@ impl PyMergeBuilder {
             .with_safe_cast(safe_cast)
             .with_streaming(streamed_exec);
 
+        if max_spill_size.is_some() || max_temp_directory_size.is_some() {
+            let session =
+                create_session_state_with_spill_config(max_spill_size, max_temp_directory_size);
+            cmd = cmd.with_session_state(Arc::new(session));
+        }
+
         if let Some(src_alias) = &source_alias {
             cmd = cmd.with_source_alias(src_alias);
         }
@@ -94,17 +102,16 @@ impl PyMergeBuilder {
         cmd = cmd.with_merge_schema(merge_schema);
 
         if let Some(writer_props) = writer_properties {
-            cmd = cmd.with_writer_properties(set_writer_properties(writer_props)?);
+            cmd = cmd.with_writer_properties(set_writer_properties(
+                writer_props,
+                &DEFAULT_PARQUET_PROPERTIES,
+            )?);
         }
 
         if let Some(commit_properties) =
             maybe_create_commit_properties(commit_properties, post_commithook_properties)
         {
             cmd = cmd.with_commit_properties(commit_properties);
-        }
-
-        if let Some(handler) = custom_execute_handler {
-            cmd = cmd.with_custom_execute_handler(handler);
         }
 
         Ok(Self {

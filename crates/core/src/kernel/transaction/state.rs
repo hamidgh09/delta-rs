@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use arrow_array::{ArrayRef, BooleanArray};
 use arrow_schema::{DataType as ArrowDataType, SchemaRef as ArrowSchemaRef};
@@ -6,12 +7,14 @@ use datafusion::common::scalar::ScalarValue;
 use datafusion::common::{Column, ToDFSchema};
 use datafusion::execution::context::SessionContext;
 use datafusion::logical_expr::Expr;
-use datafusion::physical_optimizer::pruning::{PruningPredicate, PruningStatistics};
+use datafusion::physical_optimizer::pruning::{PruningPredicateBuilder, PruningStatistics};
 
-use crate::delta_datafusion::{get_null_of_arrow_type, to_correct_scalar_value};
+use crate::delta_datafusion::{
+    Expression, create_session, get_null_of_arrow_type, to_correct_scalar_value,
+};
 use crate::errors::DeltaResult;
+use crate::kernel::snapshot::ceil_timestamps;
 use crate::kernel::{Add, EagerSnapshot};
-use crate::table::state::DeltaTableState;
 
 pub struct AddContainer<'a> {
     inner: &'a Vec<Add>,
@@ -86,10 +89,13 @@ impl<'a> AddContainer<'a> {
     /// so evaluating expressions is inexact. However, excluded files are guaranteed (for a correct log)
     /// to not contain matches by the predicate expression.
     pub fn predicate_matches(&self, predicate: Expr) -> DeltaResult<impl Iterator<Item = &Add>> {
-        //let expr = logical_expr_to_physical_expr(predicate, &self.schema);
-        let expr = SessionContext::new()
-            .create_physical_expr(predicate, &self.schema.clone().to_dfschema()?)?;
-        let pruning_predicate = PruningPredicate::try_new(expr, self.schema.clone())?;
+        let session: SessionContext = create_session().into();
+        let df_schema = Arc::new(self.schema.clone().to_dfschema()?);
+        let resolved = Expression::from(predicate).resolve(&session.state(), df_schema.clone())?;
+        let expr = session.create_physical_expr(resolved, df_schema.as_ref())?;
+        let pruning_predicate = PruningPredicateBuilder::new()
+            .with_file_schema(self.schema.clone())
+            .try_build(expr)?;
         Ok(self
             .inner
             .iter()
@@ -112,7 +118,11 @@ impl PruningStatistics for AddContainer<'_> {
     /// return the maximum values for the named column, if known.
     /// Note: the returned array must contain `num_containers()` rows.
     fn max_values(&self, column: &Column) -> Option<ArrayRef> {
-        self.get_prune_stats(column, true)
+        let max = self.get_prune_stats(column, true)?;
+        if self.partition_columns.contains(&column.name) {
+            return Some(max);
+        }
+        Some(ceil_timestamps(max))
     }
 
     /// return the number of containers (e.g. row groups) being
@@ -154,11 +164,10 @@ impl PruningStatistics for AddContainer<'_> {
         ScalarValue::iter_to_array(values).ok()
     }
 
-    /// return the number of rows for the named column in each container
-    /// as an `Option<UInt64Array>`.
+    /// return the number of rows in each container as an `Option<UInt64Array>`.
     ///
     /// Note: the returned array must contain `num_containers()` rows
-    fn row_counts(&self, _column: &Column) -> Option<ArrayRef> {
+    fn row_counts(&self) -> Option<ArrayRef> {
         let values = self.inner.iter().map(|add| {
             if let Ok(Some(statistics)) = add.get_stats() {
                 ScalarValue::UInt64(Some(statistics.num_records as u64))
@@ -203,44 +212,17 @@ impl PruningStatistics for EagerSnapshot {
         self.log_data().null_counts(column)
     }
 
-    /// return the number of rows for the named column in each container
-    /// as an `Option<UInt64Array>`.
+    /// return the number of rows in each container as an `Option<UInt64Array>`.
     ///
     /// Note: the returned array must contain `num_containers()` rows
-    fn row_counts(&self, column: &Column) -> Option<ArrayRef> {
-        self.log_data().row_counts(column)
+    fn row_counts(&self) -> Option<ArrayRef> {
+        self.log_data().row_counts()
     }
 
     // This function is required since DataFusion 35.0, but is implemented as a no-op
     // https://github.com/apache/arrow-datafusion/blob/ec6abece2dcfa68007b87c69eefa6b0d7333f628/datafusion/core/src/datasource/physical_plan/parquet/page_filter.rs#L550
     fn contained(&self, column: &Column, value: &HashSet<ScalarValue>) -> Option<BooleanArray> {
         self.log_data().contained(column, value)
-    }
-}
-
-impl PruningStatistics for DeltaTableState {
-    fn min_values(&self, column: &Column) -> Option<ArrayRef> {
-        self.snapshot.min_values(column)
-    }
-
-    fn max_values(&self, column: &Column) -> Option<ArrayRef> {
-        self.snapshot.max_values(column)
-    }
-
-    fn num_containers(&self) -> usize {
-        self.snapshot.num_containers()
-    }
-
-    fn null_counts(&self, column: &Column) -> Option<ArrayRef> {
-        self.snapshot.null_counts(column)
-    }
-
-    fn row_counts(&self, column: &Column) -> Option<ArrayRef> {
-        self.snapshot.row_counts(column)
-    }
-
-    fn contained(&self, column: &Column, values: &HashSet<ScalarValue>) -> Option<BooleanArray> {
-        self.snapshot.contained(column, values)
     }
 }
 
@@ -251,10 +233,12 @@ mod tests {
     use datafusion::logical_expr::{col, lit};
     use datafusion::prelude::SessionContext;
 
-    use super::*;
     use crate::delta_datafusion::{DataFusionMixins, files_matching_predicate};
     use crate::kernel::Action;
+    use crate::table::state::DeltaTableState;
     use crate::test_utils::{ActionFactory, TestSchemas};
+
+    use super::*;
 
     fn init_table_actions() -> Vec<Action> {
         vec![
@@ -294,6 +278,29 @@ mod tests {
             .gt(lit::<i64>(10))
             .or(col("value").lt_eq(lit::<i64>(0)));
         assert_eq!(parsed, expected)
+    }
+
+    #[tokio::test]
+    async fn test_timestamp_max_cut_to_milliseconds_keeps_file() {
+        // This file holds 22:59:32.846706, but its max statistic is 22:59:32.846.
+        let file = "part-00000-7a509247-4f58-4453-9202-51d75dee59af-c000.snappy.parquet";
+        let path = std::fs::canonicalize("../test/tests/data/delta-stats-optional").unwrap();
+        let table = crate::open_table(url::Url::from_directory_path(path).unwrap())
+            .await
+            .unwrap();
+        let log_data = table.snapshot().unwrap().log_data();
+        let max = ScalarValue::TimestampMicrosecond(Some(1666652372846000), Some("UTC".into()));
+        let predicate = col("timestamp").gt(lit(max));
+
+        let mut files =
+            files_matching_predicate(log_data.clone(), std::slice::from_ref(&predicate)).unwrap();
+        assert!(files.any(|add| add.path == file));
+
+        let adds = log_data.iter().map(|f| f.to_add()).collect();
+        let partition_columns = vec![];
+        let container = AddContainer::new(&adds, &partition_columns, log_data.read_schema());
+        let mut files = container.predicate_matches(predicate).unwrap();
+        assert!(files.any(|add| add.path == file));
     }
 
     #[tokio::test]

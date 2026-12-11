@@ -7,7 +7,7 @@
 //! ```rust
 //! # use url::Url;
 //! async {
-//!   let table_url = Url::from_directory_path("../test/tests/data/simple_table").unwrap();
+//!   let table_url = Url::from_directory_path("/abs/test/tests/data/simple_table").unwrap();
 //!   let table = deltalake_core::open_table(table_url).await.unwrap();
 //!   let version = table.version();
 //! };
@@ -18,12 +18,13 @@
 //! ```rust
 //! # use url::Url;
 //! async {
-//!   let table_url = Url::from_directory_path("../test/tests/data/simple_table").unwrap();
+//!   let table_url = Url::from_directory_path("/abs/test/tests/data/simple_table").unwrap();
 //!   let table = deltalake_core::open_table_with_version(table_url, 0).await.unwrap();
-//!   let filter = [deltalake_core::PartitionFilter {
-//!       key: "month".to_string(),
-//!       value: deltalake_core::PartitionValue::Equal("12".to_string()),
-//!   }];
+//!   let filter = [(
+//!       "month",
+//!       deltalake_core::FilterOp::Eq,
+//!       deltalake_core::FilterValue::Scalar("12"),
+//!   )];
 //!   let files = table.get_files_by_partitions(&filter).await.unwrap();
 //! };
 //! ```
@@ -41,6 +42,12 @@
 //!   let version = table.version();
 //! };
 //! ```
+//!
+//! # API stability
+//!
+//! All public enums in this crate are marked `#[non_exhaustive]`. Downstream code must
+//! include a wildcard arm when matching on them: new variants may be added in any
+//! semver-compatible (minor or patch) 2.x release.
 //!
 //! # Optional cargo package features
 //!
@@ -62,7 +69,7 @@
 //! async {
 //!   use datafusion::prelude::SessionContext;
 //!   let mut ctx = SessionContext::new();
-//!   let table_url = Url::from_directory_path("../test/tests/data/simple_table").unwrap();
+//!   let table_url = Url::from_directory_path("/abs/test/tests/data/simple_table").unwrap();
 //!   let table = deltalake_core::open_table(table_url)
 //!       .await
 //!       .unwrap();
@@ -75,18 +82,22 @@
 //! };
 //! ```
 
-// #![deny(missing_docs)]
+#![warn(missing_docs)]
 #![allow(rustdoc::invalid_html_tags)]
 #![allow(clippy::nonminimal_bool)]
 pub mod data_catalog;
+pub mod datafile;
 pub mod errors;
 pub mod kernel;
 pub mod logstore;
 pub mod operations;
+pub(crate) mod parquet_utils;
 pub mod protocol;
 pub use kernel::schema;
 pub mod table;
 
+/// Test fixtures and helpers (reference tables, env scoping, batch assertions) exposed for
+/// integration tests of this crate and downstream crates.
 #[cfg(any(test, feature = "integration_test"))]
 pub mod test_utils;
 
@@ -102,14 +113,10 @@ pub use self::data_catalog::{DataCatalog, DataCatalogError};
 pub use self::errors::*;
 pub use self::schema::partitions::*;
 pub use self::schema::*;
-pub use self::table::DeltaTable;
-pub use self::table::builder::{
-    DeltaTableBuilder, DeltaTableConfig, DeltaVersion, ensure_table_uri,
-};
+pub use self::table::builder::{DeltaTableBuilder, DeltaVersion, ensure_table_uri};
 pub use self::table::config::TableProperty;
+pub use self::table::{BlindDeltaTable, DeltaTable};
 pub use object_store::{Error as ObjectStoreError, ObjectMeta, ObjectStore, path::Path};
-#[allow(deprecated)]
-pub use operations::DeltaOps;
 
 pub use protocol::checkpoints;
 
@@ -125,21 +132,21 @@ compile_error!("You must enable at least one of the features: `rustls` or `nativ
 /// Creates and loads a DeltaTable from the given URL with current metadata.
 /// Infers the storage backend to use from the scheme in the given table URL.
 ///
-/// Will fail fast if specified `table_uri` is a local path but doesn't exist.
+/// Will fail fast if specified `table_url` is a local path but doesn't exist.
 pub async fn open_table(table_url: Url) -> Result<DeltaTable, DeltaTableError> {
-    let table = DeltaTableBuilder::from_url(table_url)?.load().await?;
+    let table = builder_from_valid_url(table_url)?.load().await?;
     Ok(table)
 }
 
 /// Same as `open_table`, but also accepts storage options to aid in building the table for a deduced
 /// `StorageService`.
 ///
-/// Will fail fast if specified `table_uri` is a local path but doesn't exist.
+/// Will fail fast if specified `table_url` is a local path but doesn't exist.
 pub async fn open_table_with_storage_options(
     table_url: Url,
     storage_options: HashMap<String, String>,
 ) -> Result<DeltaTable, DeltaTableError> {
-    let table = DeltaTableBuilder::from_url(table_url)?
+    let table = builder_from_valid_url(table_url)?
         .with_storage_options(storage_options)
         .load()
         .await?;
@@ -149,12 +156,12 @@ pub async fn open_table_with_storage_options(
 /// Creates a DeltaTable from the given URL and loads it with the metadata from the given version.
 /// Infers the storage backend to use from the scheme in the given table URL.
 ///
-/// Will fail fast if specified `table_uri` is a local path but doesn't exist.
+/// Will fail fast if specified `table_url` is a local path but doesn't exist.
 pub async fn open_table_with_version(
     table_url: Url,
-    version: i64,
+    version: crate::kernel::Version,
 ) -> Result<DeltaTable, DeltaTableError> {
-    let table = DeltaTableBuilder::from_url(table_url)?
+    let table = builder_from_valid_url(table_url)?
         .with_version(version)
         .load()
         .await?;
@@ -166,12 +173,12 @@ pub async fn open_table_with_version(
 /// Loads metadata from the version appropriate based on the given ISO-8601/RFC-3339 timestamp.
 /// Infers the storage backend to use from the scheme in the given table URL.
 ///
-/// Will fail fast if specified `table_uri` is a local path but doesn't exist.
+/// Will fail fast if specified `table_url` is a local path but doesn't exist.
 pub async fn open_table_with_ds(
     table_url: Url,
     ds: impl AsRef<str>,
 ) -> Result<DeltaTable, DeltaTableError> {
-    let table = DeltaTableBuilder::from_url(table_url)?
+    let table = builder_from_valid_url(table_url)?
         .with_datestring(ds)?
         .load()
         .await?;
@@ -180,16 +187,34 @@ pub async fn open_table_with_ds(
 
 static CLIENT_VERSION: OnceLock<String> = OnceLock::new();
 
+/// Record the client version reported by `crate_version`.
+///
+/// Bindings (such as the Python package) call this once at startup so that user agents and
+/// telemetry identify the embedding client rather than the bare core crate version. Subsequent
+/// calls after the first are ignored.
 pub fn init_client_version(version: &str) {
     let _ = CLIENT_VERSION.set(version.to_string());
 }
 
 /// Returns Rust core version or custom set client_version such as the py-binding
+///
+/// ```
+/// // Always returns a non-empty version string.
+/// assert!(!deltalake_core::crate_version().is_empty());
+/// ```
 pub fn crate_version() -> &'static str {
     CLIENT_VERSION
         .get()
         .map(|s| s.as_str())
         .unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+/// Creates `DeltaTableBuilder` from verified table url.
+/// Will fail fast if specified `table_url` is a local path but doesn't exist.
+fn builder_from_valid_url(table_url: Url) -> Result<DeltaTableBuilder, DeltaTableError> {
+    let url = table::builder::parse_table_uri(table_url.as_str())?;
+
+    DeltaTableBuilder::from_url(url)
 }
 
 #[cfg(test)]
@@ -411,14 +436,16 @@ mod tests {
         let table = crate::open_table(table_url).await.unwrap();
 
         let filters = vec![
-            crate::PartitionFilter {
-                key: "month".to_string(),
-                value: crate::PartitionValue::Equal("2".to_string()),
-            },
-            crate::PartitionFilter {
-                key: "year".to_string(),
-                value: crate::PartitionValue::Equal("2020".to_string()),
-            },
+            (
+                "month",
+                crate::FilterOp::Eq,
+                crate::FilterValue::Scalar("2"),
+            ),
+            (
+                "year",
+                crate::FilterOp::Eq,
+                crate::FilterValue::Scalar("2020"),
+            ),
         ];
 
         assert_eq!(
@@ -440,10 +467,11 @@ mod tests {
             ]
         );
 
-        let filters = vec![crate::PartitionFilter {
-            key: "month".to_string(),
-            value: crate::PartitionValue::NotEqual("2".to_string()),
-        }];
+        let filters = vec![(
+            "month",
+            crate::FilterOp::Ne,
+            crate::FilterValue::Scalar("2"),
+        )];
         assert_eq!(
             table.get_files_by_partitions(&filters).await.unwrap(),
             vec![
@@ -462,10 +490,11 @@ mod tests {
             ]
         );
 
-        let filters = vec![crate::PartitionFilter {
-            key: "month".to_string(),
-            value: crate::PartitionValue::In(vec!["2".to_string(), "12".to_string()]),
-        }];
+        let filters = vec![(
+            "month",
+            crate::FilterOp::In,
+            crate::FilterValue::Set(vec!["2", "12"]),
+        )];
         assert_eq!(
             table.get_files_by_partitions(&filters).await.unwrap(),
             vec![
@@ -484,10 +513,11 @@ mod tests {
             ]
         );
 
-        let filters = vec![crate::PartitionFilter {
-            key: "month".to_string(),
-            value: crate::PartitionValue::NotIn(vec!["2".to_string(), "12".to_string()]),
-        }];
+        let filters = vec![(
+            "month",
+            crate::FilterOp::NotIn,
+            crate::FilterValue::Set(vec!["2", "12"]),
+        )];
         assert_eq!(
             table.get_files_by_partitions(&filters).await.unwrap(),
             vec![
@@ -509,10 +539,7 @@ mod tests {
         let table_url = url::Url::from_directory_path(table_path).unwrap();
         let table = crate::open_table(table_url).await.unwrap();
 
-        let filters = vec![crate::PartitionFilter {
-            key: "k".to_string(),
-            value: crate::PartitionValue::Equal("A".to_string()),
-        }];
+        let filters = vec![("k", crate::FilterOp::Eq, crate::FilterValue::Scalar("A"))];
         assert_eq!(
             table.get_files_by_partitions(&filters).await.unwrap(),
             vec![Path::from(
@@ -520,10 +547,7 @@ mod tests {
             )]
         );
 
-        let filters = vec![crate::PartitionFilter {
-            key: "k".to_string(),
-            value: crate::PartitionValue::Equal("".to_string()),
-        }];
+        let filters = vec![("k", crate::FilterOp::Eq, crate::FilterValue::Scalar(""))];
         assert_eq!(
             table.get_files_by_partitions(&filters).await.unwrap(),
             vec![Path::from(
@@ -550,10 +574,7 @@ mod tests {
             ]
         );
 
-        let filters = vec![crate::PartitionFilter {
-            key: "x".to_string(),
-            value: crate::PartitionValue::Equal("A/A".to_string()),
-        }];
+        let filters = vec![("x", crate::FilterOp::Eq, crate::FilterValue::Scalar("A/A"))];
         assert_eq!(
             table.get_files_by_partitions(&filters).await.unwrap(),
             vec![Path::parse(
@@ -573,19 +594,13 @@ mod tests {
         let table_url = url::Url::from_directory_path(table_path).unwrap();
         let table = crate::open_table(table_url).await.unwrap();
 
-        let filters = vec![crate::PartitionFilter {
-            key: "x".to_string(),
-            value: crate::PartitionValue::LessThanOrEqual("9".to_string()),
-        }];
+        let filters = vec![("x", crate::FilterOp::Le, crate::FilterValue::Scalar("9"))];
         assert_eq!(
             table.get_files_by_partitions(&filters).await.unwrap().len(),
             1
         );
 
-        let filters = vec![crate::PartitionFilter {
-            key: "y".to_string(),
-            value: crate::PartitionValue::LessThan("10.0".to_string()),
-        }];
+        let filters = vec![("y", crate::FilterOp::Lt, crate::FilterValue::Scalar("10.0"))];
         assert_eq!(
             table.get_files_by_partitions(&filters).await.unwrap().len(),
             1
@@ -604,22 +619,22 @@ mod tests {
 
         let history1: Vec<_> = table
             .history(None)
+            .try_collect()
             .await
-            .expect("Cannot get table history")
-            .collect();
+            .expect("Cannot get table history");
         let history2: Vec<_> = latest_table
             .history(None)
+            .try_collect()
             .await
-            .expect("Cannot get table history")
-            .collect();
+            .expect("Cannot get table history");
 
         assert_eq!(history1, history2);
 
         let history3: Vec<_> = latest_table
             .history(Some(5))
+            .try_collect()
             .await
-            .expect("Cannot get table history")
-            .collect();
+            .expect("Cannot get table history");
         assert_eq!(history3.len(), 5);
     }
 
@@ -644,18 +659,18 @@ mod tests {
         // load history for table version with available log file
         let history: Vec<_> = table
             .history(Some(5))
+            .try_collect()
             .await
-            .expect("Cannot get table history")
-            .collect();
+            .expect("Cannot get table history");
 
         assert_eq!(history.len(), 5);
 
         // load history for table version without log file
         let history: Vec<_> = table
             .history(Some(10))
+            .try_collect()
             .await
-            .expect("Cannot get table history")
-            .collect();
+            .expect("Cannot get table history");
 
         assert_eq!(history.len(), 8);
     }
@@ -709,14 +724,14 @@ mod tests {
 
         let version_0_history: Vec<_> = version_0_table
             .history(None)
+            .try_collect()
             .await
-            .expect("Cannot get table history")
-            .collect();
+            .expect("Cannot get table history");
         let latest_table_history: Vec<_> = latest_table
             .history(None)
+            .try_collect()
             .await
-            .expect("Cannot get table history")
-            .collect();
+            .expect("Cannot get table history");
 
         assert_eq!(latest_table_history, version_0_history);
     }
@@ -742,6 +757,40 @@ mod tests {
             error,
             DeltaTableError::InvalidTableLocation(_expected_error_msg),
         ))
+    }
+
+    #[test]
+    fn test_builder_from_valid_url_local_existing_path() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let table_path = std::fs::canonicalize(tmp_dir.path()).unwrap();
+        let table_url = Url::from_directory_path(table_path).unwrap();
+
+        let builder = builder_from_valid_url(table_url.clone()).unwrap();
+        let built = builder.build().unwrap();
+
+        assert_eq!(built.table_url(), &table_url);
+    }
+
+    #[test]
+    fn test_builder_from_valid_url_local_missing_path() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let missing_path = tmp_dir.path().join("missing-table");
+        assert!(!missing_path.exists());
+
+        let table_url = Url::from_directory_path(missing_path).unwrap();
+        let error = builder_from_valid_url(table_url).unwrap_err();
+
+        assert!(matches!(error, DeltaTableError::InvalidTableLocation(_)));
+    }
+
+    #[test]
+    fn test_builder_from_valid_url_remote_path() {
+        let table_url = Url::parse("memory:///table/path/").unwrap();
+
+        let builder = builder_from_valid_url(table_url.clone()).unwrap();
+        let built = builder.build().unwrap();
+
+        assert_eq!(built.table_url(), &table_url);
     }
 
     /// <https://github.com/delta-io/delta-rs/issues/2152>

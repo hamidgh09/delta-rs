@@ -1,6 +1,6 @@
 [package]
 name = "deltalake-hdfs"
-version = "1.0.0"
+version = "2.0.0"
 authors.workspace = true
 keywords.workspace = true
 readme.workspace = true
@@ -12,8 +12,9 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-deltalake-core = { version = "0.30.0", path = "../core"}
-hopsfs-native-object-store = "1.2.3"
+deltalake-core = { version = "2.0", path = "../core", default-features = false}
+# TODO(HOPSFS-485): drop the git source once hopsfs-native-object-store 1.3.0 is published.
+hopsfs-native-object-store = { version = "1.3.0", git = "https://github.com/hamidgh09/hopsfs-native-object-store", branch = "HOPSFS-485" }
 
 # workspace dependencies
 tokio = { workspace = true }
@@ -27,4 +28,10 @@ deltalake-test = { path = "../test" }
 walkdir = "2"
 
 [features]
+default = ["rustls"]
+native-tls = ["deltalake-core/native-tls"]
+rustls = ["deltalake-core/rustls"]
 integration_test = ["hopsfs-native-object-store/integration-test"]
+
+[lints]
+workspace = true

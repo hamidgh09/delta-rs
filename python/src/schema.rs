@@ -49,9 +49,7 @@ fn schema_type_to_python(schema_type: DataType, py: Python<'_>) -> PyResult<Boun
             let struct_type: StructType = (*struct_type).into();
             Ok(struct_type.into_py_any(py)?.into_bound(py))
         }
-        DataType::Variant(_) => {
-            unimplemented!("Variant type not yet supported")
-        }
+        DataType::Variant(_) => Ok(VariantType::new().into_py_any(py)?.into_bound(py)),
     }
 }
 
@@ -68,6 +66,9 @@ fn python_type_to_schema(ob: &Bound<'_, PyAny>) -> PyResult<DataType> {
     if let Ok(struct_type) = ob.extract::<StructType>() {
         return Ok(struct_type.into());
     }
+    if ob.extract::<VariantType>().is_ok() {
+        return Ok(DataType::unshredded_variant());
+    }
     if let Ok(raw_primitive) = ob.extract::<String>() {
         // Pass through PrimitiveType::new() to do validation
         return PrimitiveType::new(raw_primitive)
@@ -76,7 +77,7 @@ fn python_type_to_schema(ob: &Bound<'_, PyAny>) -> PyResult<DataType> {
     Err(PyValueError::new_err("Invalid data type"))
 }
 
-#[pyclass(module = "deltalake._internal")]
+#[pyclass(module = "deltalake._internal", from_py_object)]
 #[derive(Clone)]
 pub struct PrimitiveType {
     inner_type: DeltaPrimitive,
@@ -177,10 +178,96 @@ impl PrimitiveType {
     }
 }
 
-#[pyclass(module = "deltalake._internal")]
+#[pyclass(module = "deltalake._internal", from_py_object)]
 #[derive(Clone)]
 pub struct ArrayType {
     inner_type: DeltaArrayType,
+}
+
+#[pyclass(module = "deltalake._internal", from_py_object)]
+#[derive(Clone)]
+pub struct VariantType;
+
+impl From<VariantType> for DataType {
+    fn from(_: VariantType) -> DataType {
+        DataType::unshredded_variant()
+    }
+}
+
+impl TryFrom<DataType> for VariantType {
+    type Error = PyErr;
+
+    fn try_from(value: DataType) -> PyResult<Self> {
+        match value {
+            DataType::Variant(_) => Ok(Self),
+            _ => Err(PyTypeError::new_err("Type is not variant")),
+        }
+    }
+}
+
+#[pymethods]
+impl VariantType {
+    #[new]
+    fn new() -> Self {
+        Self
+    }
+
+    fn __repr__(&self) -> String {
+        "VariantType()".to_string()
+    }
+
+    fn __richcmp__(&self, _other: VariantType, cmp: pyo3::basic::CompareOp) -> PyResult<bool> {
+        match cmp {
+            pyo3::basic::CompareOp::Eq => Ok(true),
+            pyo3::basic::CompareOp::Ne => Ok(false),
+            _ => Err(PyNotImplementedError::new_err(
+                "Only == and != are supported.",
+            )),
+        }
+    }
+
+    #[getter]
+    fn get_type(&self) -> String {
+        "variant".to_string()
+    }
+
+    #[pyo3(text_signature = "($self)")]
+    fn to_json(&self) -> PyResult<String> {
+        serde_json::to_string(&DataType::unshredded_variant())
+            .map_err(|err| PyException::new_err(err.to_string()))
+    }
+
+    #[staticmethod]
+    #[pyo3(text_signature = "(type_json)")]
+    fn from_json(type_json: String) -> PyResult<Self> {
+        let data_type: DataType = serde_json::from_str(&type_json)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        data_type.try_into()
+    }
+
+    #[pyo3(text_signature = "($self)")]
+    fn to_arrow(&self) -> PyResult<Arro3DataType> {
+        let arrow_type: ArrowDataType = (&DataType::unshredded_variant())
+            .try_into_arrow()
+            .map_err(|err: ArrowError| PyException::new_err(err.to_string()))?;
+        Ok(arrow_type.into())
+    }
+
+    #[staticmethod]
+    #[pyo3(text_signature = "(data_type)")]
+    fn from_arrow(data_type: PyDataType) -> PyResult<Self> {
+        let inner_type: DataType = (&data_type.into_inner())
+            .try_into_kernel()
+            .map_err(|err: ArrowError| PyException::new_err(err.to_string()))?;
+        inner_type.try_into()
+    }
+
+    fn __arrow_c_schema__<'py>(&self, py: Python<'py>) -> PyArrowResult<Bound<'py, PyCapsule>> {
+        let arrow_type: ArrowDataType = (&DataType::unshredded_variant())
+            .try_into_arrow()
+            .map_err(|err: ArrowError| PyException::new_err(err.to_string()))?;
+        to_schema_pycapsule(py, arrow_type)
+    }
 }
 
 impl From<DeltaArrayType> for ArrayType {
@@ -303,7 +390,7 @@ impl ArrayType {
     }
 }
 
-#[pyclass(module = "deltalake._internal")]
+#[pyclass(module = "deltalake._internal", from_py_object)]
 #[derive(Clone)]
 pub struct MapType {
     inner_type: DeltaMapType,
@@ -445,7 +532,7 @@ impl MapType {
     }
 }
 
-#[pyclass(module = "deltalake._internal")]
+#[pyclass(module = "deltalake._internal", from_py_object)]
 #[derive(Clone)]
 pub struct Field {
     pub inner: StructField,
@@ -571,8 +658,7 @@ impl Field {
 
     #[pyo3(text_signature = "($self)")]
     fn to_arrow(&self) -> PyResult<Arro3Field> {
-        let inner_type = self.inner.clone();
-        let field: ArrowField = (&inner_type)
+        let field: ArrowField = (&self.inner)
             .try_into_arrow()
             .map_err(|err: ArrowError| PyException::new_err(err.to_string()))?;
 
@@ -592,15 +678,14 @@ impl Field {
     }
 
     fn __arrow_c_schema__<'py>(&self, py: Python<'py>) -> PyArrowResult<Bound<'py, PyCapsule>> {
-        let inner_type = self.inner.clone();
-        let field: ArrowField = (&inner_type)
+        let field: ArrowField = (&self.inner)
             .try_into_arrow()
             .map_err(|err: ArrowError| PyException::new_err(err.to_string()))?;
         to_schema_pycapsule(py, field)
     }
 }
 
-#[pyclass(subclass, module = "deltalake._internal")]
+#[pyclass(subclass, module = "deltalake._internal", from_py_object)]
 #[derive(Clone)]
 pub struct StructType {
     pub(crate) inner_type: DeltaStructType,
@@ -740,16 +825,20 @@ pub fn schema_to_pyobject(
 
 /// A Delta Lake schema
 ///
-/// Create using a list of :class:`Field`:
+/// Create using a list of [deltalake.Field][deltalake.Field]:
 ///
-/// >>> Schema([Field("x", "integer"), Field("y", "string")])
+/// ```python
+/// Schema([Field("x", "integer"), Field("y", "string")])
 /// Schema([Field(x, PrimitiveType("integer"), nullable=True), Field(y, PrimitiveType("string"), nullable=True)])
+/// ```
 ///
-/// Or create from a PyArrow schema:
+/// Or create from a [pyarrow.Schema][pyarrow.Schema]:
 ///
-/// >>> from arro3.core import DateType, Schema as ArrowSchema
-/// >>> Schema.from_pyarrow(ArrowSchema({"x": DateType.int32(), "y": DateType.string()}))
-/// Schema([Field(x, PrimitiveType("integer"), nullable=True), Field(y, PrimitiveType("string"), nullable=True)])
+/// ```py
+/// from arro3.core import DataType, Field as ArrowField, Schema as ArrowSchema
+/// Schema.from_arrow(ArrowSchema([ArrowField("x", DataType.int32()), ArrowField("y", DataType.string())]))
+/// Schema([Field("x", PrimitiveType("integer"), nullable=True), Field("y", PrimitiveType("string"), nullable=True)])
+/// ```
 #[pyclass(extends = StructType, name = "Schema", module = "deltalake._internal")]
 pub struct PySchema;
 
@@ -757,14 +846,14 @@ pub struct PySchema;
 impl PySchema {
     #[new]
     #[pyo3(signature = (fields))]
-    fn new(fields: Vec<PyRef<Field>>) -> PyResult<(Self, StructType)> {
+    fn new(fields: Vec<PyRef<Field>>) -> PyResult<PyClassInitializer<Self>> {
         let fields: Vec<StructField> = fields
             .into_iter()
             .map(|field| field.inner.clone())
             .collect();
         let inner_type = DeltaStructType::try_new(fields)
             .map_err(|e| SchemaMismatchError::new_err(e.to_string()))?;
-        Ok((Self {}, StructType { inner_type }))
+        Ok(PyClassInitializer::from(StructType { inner_type }).add_subclass(Self))
     }
 
     fn __repr__(self_: PyRef<'_, Self>, py: Python) -> PyResult<String> {
@@ -799,7 +888,7 @@ impl PySchema {
     #[pyo3(signature = (as_large_types = false))]
     fn to_arrow(self_: PyRef<'_, Self>, as_large_types: bool) -> PyResult<Arro3Schema> {
         let super_ = self_.as_ref();
-        let res: ArrowSchema = (&super_.inner_type.clone())
+        let res: ArrowSchema = (&super_.inner_type)
             .try_into_arrow()
             .map_err(|err: ArrowError| PyException::new_err(err.to_string()))?;
 
@@ -872,7 +961,7 @@ impl PySchema {
     ) -> PyArrowResult<Bound<'py, PyCapsule>> {
         let super_ = self_.as_ref();
 
-        let res: ArrowSchema = (&super_.inner_type.clone())
+        let res: ArrowSchema = (&super_.inner_type)
             .try_into_arrow()
             .map_err(|err: ArrowError| PyException::new_err(err.to_string()))?;
         to_schema_pycapsule(py, res)

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::TableProperty;
 use crate::kernel::{DeltaResult, error::Error};
-use crate::kernel::{StructType, StructTypeExt};
+use crate::kernel::{StructType, StructTypeExt, Version};
 
 pub use delta_kernel::actions::{Metadata, Protocol};
 
@@ -43,16 +43,22 @@ pub fn new_metadata(
 /// while the update / mutation APIs are being implemented. It allows us to implement
 /// additional APIs on the Metadata action and hide specifics of how we do the updates.
 pub trait MetadataExt {
+    /// Return a copy of the metadata with its unique table identifier replaced.
     fn with_table_id(self, table_id: String) -> DeltaResult<Metadata>;
 
+    /// Return a copy of the metadata with the user-facing table name set.
     fn with_name(self, name: String) -> DeltaResult<Metadata>;
 
+    /// Return a copy of the metadata with the table description set.
     fn with_description(self, description: String) -> DeltaResult<Metadata>;
 
+    /// Return a copy of the metadata whose schema string is replaced with `schema`.
     fn with_schema(self, schema: &StructType) -> DeltaResult<Metadata>;
 
+    /// Return a copy of the metadata with a single configuration key set to `value`.
     fn add_config_key(self, key: String, value: String) -> DeltaResult<Metadata>;
 
+    /// Return a copy of the metadata with the given configuration key removed.
     fn remove_config_key(self, key: &str) -> DeltaResult<Metadata>;
 }
 
@@ -146,16 +152,51 @@ impl MetadataExt for Metadata {
     }
 }
 
+/// Checks if a datatype matches another type, or any of its inner fields match.
+fn matches_datatype(dtype_to_check: &DataType, dtype: &DataType) -> bool {
+    match dtype_to_check {
+        to_check if dtype == to_check => true,
+        DataType::Array(inner) => matches_datatype(inner.element_type(), dtype),
+        DataType::Struct(inner) => inner
+            .fields()
+            .any(|f| matches_datatype(f.data_type(), dtype)),
+        DataType::Map(inner) => {
+            matches_datatype(inner.key_type(), dtype) || matches_datatype(inner.value_type(), dtype)
+        }
+        _ => false,
+    }
+}
+
 /// checks if table contains timestamp_ntz in any field including nested fields.
 pub fn contains_timestampntz<'a>(mut fields: impl Iterator<Item = &'a StructField>) -> bool {
+    fields.any(|f| matches_datatype(f.data_type(), &DataType::TIMESTAMP_NTZ))
+}
+
+#[cfg(feature = "nanosecond-timestamps")]
+/// checks if table contains timestamp_nanos or timestamp_nanos_ntz in any
+/// field including nested fields. Both primitive types require the same
+/// `timestampNanos` table feature.
+pub fn contains_timestamp_nanos<'a>(mut fields: impl Iterator<Item = &'a StructField>) -> bool {
+    fields.any(|f| {
+        matches_datatype(f.data_type(), &DataType::TIMESTAMP_NANOS)
+            || matches_datatype(f.data_type(), &DataType::TIMESTAMP_NANOS_NTZ)
+    })
+}
+
+/// checks if table contains variant in any field including nested fields.
+pub(crate) fn contains_variant<'a>(mut fields: impl Iterator<Item = &'a StructField>) -> bool {
     fn _check_type(dtype: &DataType) -> bool {
         match dtype {
-            &DataType::TIMESTAMP_NTZ => true,
+            DataType::Variant(_) => true,
             DataType::Array(inner) => _check_type(inner.element_type()),
             DataType::Struct(inner) => inner.fields().any(|f| _check_type(f.data_type())),
+            DataType::Map(inner) => {
+                _check_type(inner.key_type()) || _check_type(inner.value_type())
+            }
             _ => false,
         }
     }
+
     fields.any(|f| _check_type(f.data_type()))
 }
 
@@ -166,8 +207,6 @@ pub fn contains_timestampntz<'a>(mut fields: impl Iterator<Item = &'a StructFiel
 pub(crate) trait ProtocolExt {
     fn reader_features_set(&self) -> Option<HashSet<TableFeature>>;
     fn writer_features_set(&self) -> Option<HashSet<TableFeature>>;
-    fn append_reader_features(self, reader_features: &[TableFeature]) -> Protocol;
-    fn append_writer_features(self, writer_features: &[TableFeature]) -> Protocol;
     fn move_table_properties_into_features(
         self,
         configuration: &HashMap<String, String>,
@@ -189,18 +228,6 @@ impl ProtocolExt for Protocol {
     fn writer_features_set(&self) -> Option<HashSet<TableFeature>> {
         self.writer_features()
             .map(|features| features.iter().cloned().collect())
-    }
-
-    fn append_reader_features(self, reader_features: &[TableFeature]) -> Protocol {
-        let mut inner = ProtocolInner::from_kernel(&self);
-        inner = inner.append_reader_features(reader_features.iter().cloned());
-        inner.as_kernel()
-    }
-
-    fn append_writer_features(self, writer_features: &[TableFeature]) -> Protocol {
-        let mut inner = ProtocolInner::from_kernel(&self);
-        inner = inner.append_writer_features(writer_features.iter().cloned());
-        inner.as_kernel()
     }
 
     fn move_table_properties_into_features(
@@ -228,6 +255,19 @@ impl ProtocolExt for Protocol {
         Ok(inner.as_kernel())
     }
 }
+
+/// Features that legacy protocol versions above delta-rs's default `(1, 2)` imply, with the lowest
+/// reader and writer versions that imply each one, as in the "Reader Version Requirements" and
+/// "Writer Version Requirements" tables of PROTOCOL.md. `appendOnly` and `invariants` (writer
+/// version 2) are left out so that tables upgraded from the default keep their current feature
+/// lists; [`writer_features_for_version`] adds both when properties move a table to writer 7.
+const LEGACY_IMPLIED_FEATURES: [(i32, i32, TableFeature); 5] = [
+    (1, 3, TableFeature::CheckConstraints),
+    (1, 4, TableFeature::ChangeDataFeed),
+    (1, 4, TableFeature::GeneratedColumns),
+    (2, 5, TableFeature::ColumnMapping),
+    (1, 6, TableFeature::IdentityColumns),
+];
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -285,7 +325,57 @@ impl ProtocolInner {
 
     pub(crate) fn as_kernel(&self) -> Protocol {
         // this ugliness is a stop-gap until we resolve: https://github.com/delta-io/delta-kernel-rs/issues/1055
-        serde_json::from_value(serde_json::to_value(self).unwrap()).unwrap()
+        serde_json::from_value(serde_json::to_value(self).unwrap())
+            .expect("Failed to convert Protocol to a kernel implementation")
+    }
+
+    /// Moves a legacy reader protocol to reader version 3, listing the reader features that its
+    /// version implied, so that moving to table features keeps them supported
+    fn upgrade_to_reader_features(&mut self) {
+        if self.min_reader_version >= 3 {
+            return;
+        }
+        let supports_column_mapping = if self.min_reader_version < 2 {
+            false
+        } else if self.min_writer_version < 7 {
+            self.min_writer_version >= 5
+        } else {
+            self.writer_features
+                .as_ref()
+                .is_some_and(|features| features.contains(&TableFeature::ColumnMapping))
+        };
+        let reader_features = self.reader_features.get_or_insert_with(HashSet::new);
+        if supports_column_mapping {
+            reader_features.insert(TableFeature::ColumnMapping);
+        }
+        self.min_reader_version = 3;
+    }
+
+    /// Moves a legacy writer protocol to writer version 7, listing the writer features that its
+    /// versions implied, so that moving to table features keeps them supported
+    fn upgrade_to_writer_features(&mut self) {
+        if self.min_writer_version >= 7 {
+            return;
+        }
+        let writer_features = self.writer_features.get_or_insert_with(HashSet::new);
+        for (min_reader_version, min_writer_version, feature) in &LEGACY_IMPLIED_FEATURES {
+            if self.min_writer_version < *min_writer_version {
+                continue;
+            }
+            let reader_supports = if self.min_reader_version < 3 {
+                self.min_reader_version >= *min_reader_version
+            } else if *min_reader_version == 1 {
+                true
+            } else {
+                self.reader_features
+                    .as_ref()
+                    .is_some_and(|features| features.contains(feature))
+            };
+            if reader_supports {
+                writer_features.insert(feature.clone());
+            }
+        }
+        self.min_writer_version = 7;
     }
 
     /// Append the reader features in the protocol action, automatically bumps min_reader_version
@@ -298,7 +388,7 @@ impl ProtocolInner {
             .map(Into::into)
             .collect::<HashSet<_>>();
         if !all_reader_features.is_empty() {
-            self.min_reader_version = 3;
+            self.upgrade_to_reader_features();
             match self.reader_features {
                 Some(mut features) => {
                     features.extend(all_reader_features);
@@ -320,8 +410,7 @@ impl ProtocolInner {
             .map(|c| c.into())
             .collect::<HashSet<_>>();
         if !all_writer_features.is_empty() {
-            self.min_writer_version = 7;
-
+            self.upgrade_to_writer_features();
             match self.writer_features {
                 Some(mut features) => {
                     features.extend(all_writer_features);
@@ -407,9 +496,23 @@ impl ProtocolInner {
         let generated_cols = schema.get_generated_columns()?;
         let invariants = schema.get_invariants()?;
         let contains_timestamp_ntz = self.contains_timestampntz(schema.fields());
+        #[cfg(feature = "nanosecond-timestamps")]
+        let contains_timestamp_nanos = self.contains_timestamp_nanos(schema.fields());
+        let contains_variant = self.contains_variant(schema.fields());
 
         if contains_timestamp_ntz {
             self = self.enable_timestamp_ntz()
+        }
+
+        #[cfg(feature = "nanosecond-timestamps")]
+        if contains_timestamp_nanos {
+            // Per the protocol RFC, non-timezone timestamps need to be required
+            // too, since there will eventually be a
+            // nanoseconds-without-timezones primitive type too.
+            self = self.enable_timestamp_nanos().enable_timestamp_ntz()
+        }
+        if contains_variant {
+            self = self.enable_variant_type()
         }
 
         if !generated_cols.is_empty() {
@@ -430,6 +533,7 @@ impl ProtocolInner {
         new_properties: &HashMap<String, String>,
         raise_if_not_exists: bool,
     ) -> DeltaResult<Self> {
+        let original_min_writer_version = self.min_writer_version;
         let mut parsed_properties: HashMap<TableProperty, String> = HashMap::new();
 
         for (key, value) in new_properties {
@@ -442,12 +546,38 @@ impl ProtocolInner {
             }
         }
 
+        // Check and update delta.minWriterVersion.
+        if let Some(min_writer_version) = parsed_properties.get(&TableProperty::MinWriterVersion) {
+            let new_min_writer_version = min_writer_version.parse::<i32>();
+            match new_min_writer_version {
+                Ok(version) => match version {
+                    7 => self.upgrade_to_writer_features(),
+                    2..=6 => {
+                        if version > self.min_writer_version {
+                            self.min_writer_version = version
+                        }
+                    }
+                    _ => {
+                        return Err(Error::Generic(format!(
+                            "delta.minWriterVersion = '{min_writer_version}' is invalid, valid values are ['2','3','4','5','6','7']"
+                        )));
+                    }
+                },
+                Err(_) => {
+                    return Err(Error::Generic(format!(
+                        "delta.minWriterVersion = '{min_writer_version}' is invalid, valid values are ['2','3','4','5','6','7']"
+                    )));
+                }
+            }
+        }
+
         // Check and update delta.minReaderVersion
         if let Some(min_reader_version) = parsed_properties.get(&TableProperty::MinReaderVersion) {
             let new_min_reader_version = min_reader_version.parse::<i32>();
             match new_min_reader_version {
                 Ok(version) => match version {
-                    1..=3 => {
+                    3 => self.upgrade_to_reader_features(),
+                    1..=2 => {
                         if version > self.min_reader_version {
                             self.min_reader_version = version
                         }
@@ -466,27 +596,23 @@ impl ProtocolInner {
             }
         }
 
-        // Check and update delta.minWriterVersion
-        if let Some(min_writer_version) = parsed_properties.get(&TableProperty::MinWriterVersion) {
-            let new_min_writer_version = min_writer_version.parse::<i32>();
-            match new_min_writer_version {
-                Ok(version) => match version {
-                    2..=7 => {
-                        if version > self.min_writer_version {
-                            self.min_writer_version = version
-                        }
-                    }
-                    _ => {
-                        return Err(Error::Generic(format!(
-                            "delta.minWriterVersion = '{min_writer_version}' is invalid, valid values are ['2','3','4','5','6','7']"
-                        )));
-                    }
-                },
-                Err(_) => {
-                    return Err(Error::Generic(format!(
-                        "delta.minWriterVersion = '{min_writer_version}' is invalid, valid values are ['2','3','4','5','6','7']"
-                    )));
-                }
+        // Check columnMappingMode and bump protocol or add reader/writerFeatures
+        if let Some(mode) = parsed_properties.get(&TableProperty::ColumnMappingMode)
+            && mode.as_str() != "none"
+        {
+            if self.min_reader_version >= 3 {
+                self.reader_features
+                    .get_or_insert_with(HashSet::new)
+                    .insert(TableFeature::ColumnMapping);
+            } else {
+                self.min_reader_version = self.min_reader_version.max(2);
+            }
+            if self.min_writer_version >= 7 {
+                self.writer_features
+                    .get_or_insert_with(HashSet::new)
+                    .insert(TableFeature::ColumnMapping);
+            } else {
+                self.min_writer_version = self.min_writer_version.max(5);
             }
         }
 
@@ -523,24 +649,14 @@ impl ProtocolInner {
             let if_enable_dv = enable_dv.to_ascii_lowercase().parse::<bool>();
             match if_enable_dv {
                 Ok(true) => {
-                    let writer_features = match self.writer_features {
-                        Some(mut features) => {
-                            features.insert(TableFeature::DeletionVectors);
-                            features
-                        }
-                        None => HashSet::from([TableFeature::DeletionVectors]),
-                    };
-                    let reader_features = match self.reader_features {
-                        Some(mut features) => {
-                            features.insert(TableFeature::DeletionVectors);
-                            features
-                        }
-                        None => HashSet::from([TableFeature::DeletionVectors]),
-                    };
-                    self.min_reader_version = 3;
-                    self.min_writer_version = 7;
-                    self.writer_features = Some(writer_features);
-                    self.reader_features = Some(reader_features);
+                    self.upgrade_to_reader_features();
+                    self.upgrade_to_writer_features();
+                    self.reader_features
+                        .get_or_insert_with(HashSet::new)
+                        .insert(TableFeature::DeletionVectors);
+                    self.writer_features
+                        .get_or_insert_with(HashSet::new)
+                        .insert(TableFeature::DeletionVectors);
                 }
                 Ok(false) => {}
                 _ => {
@@ -550,6 +666,25 @@ impl ProtocolInner {
                 }
             }
         }
+
+        // If the minWriterVersion has been set to 7 then there are additional writer features
+        // which must be applied
+        if self.min_writer_version >= 7
+            && original_min_writer_version < 7
+            && let Some(features) = writer_features_for_version(self.min_writer_version)
+        {
+            self = self.append_writer_features(features);
+            // When setting the minWriterVersion the minReaderVersion must necessarily come up to
+            // version 2 if it's not already there
+            if self.min_reader_version < 2 {
+                self.min_reader_version = 2;
+            }
+        }
+        // minReaderVersion 3 needs a readerFeatures list, but it lists only the features the table
+        // uses, so it can be empty
+        if self.min_reader_version >= 3 && self.reader_features.is_none() {
+            self.reader_features = Some(HashSet::new());
+        }
         Ok(self)
     }
 
@@ -558,10 +693,36 @@ impl ProtocolInner {
         contains_timestampntz(fields)
     }
 
+    /// checks if table contains variant in any field including nested fields.
+    fn contains_variant<'a>(&self, fields: impl Iterator<Item = &'a StructField>) -> bool {
+        contains_variant(fields)
+    }
+
     /// Enable timestamp_ntz in the protocol
     fn enable_timestamp_ntz(mut self) -> Self {
         self = self.append_reader_features([TableFeature::TimestampWithoutTimezone]);
         self = self.append_writer_features([TableFeature::TimestampWithoutTimezone]);
+        self
+    }
+
+    #[cfg(feature = "nanosecond-timestamps")]
+    /// checks if table contains timestamp_nanos in any field including nested fields.
+    fn contains_timestamp_nanos<'a>(&self, fields: impl Iterator<Item = &'a StructField>) -> bool {
+        contains_timestamp_nanos(fields)
+    }
+
+    #[cfg(feature = "nanosecond-timestamps")]
+    /// Enable timestamp_nanos in the protocol
+    fn enable_timestamp_nanos(mut self) -> Self {
+        self = self.append_reader_features([TableFeature::TimestampNanos]);
+        self = self.append_writer_features([TableFeature::TimestampNanos]);
+        self
+    }
+
+    /// Enable variantType in the protocol
+    fn enable_variant_type(mut self) -> Self {
+        self = self.append_reader_features([TableFeature::VariantType]);
+        self = self.append_writer_features([TableFeature::VariantType]);
         self
     }
 
@@ -588,6 +749,7 @@ impl ProtocolInner {
 /// High level table features
 #[derive(Serialize, Deserialize, Debug, Clone, Eq, PartialEq, Hash)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub enum TableFeatures {
     /// Mapping of one column to another
     ColumnMapping,
@@ -596,6 +758,10 @@ pub enum TableFeatures {
     /// timestamps without timezone support
     #[serde(rename = "timestampNtz")]
     TimestampWithoutTimezone,
+    #[cfg(feature = "nanosecond-timestamps")]
+    #[serde(rename = "timestampNanos")]
+    /// Timestamps that are nanosecond resolution
+    TimestampNanos,
     /// version 2 of checkpointing
     V2Checkpoint,
     /// Append Only Tables
@@ -616,6 +782,13 @@ pub enum TableFeatures {
     DomainMetadata,
     /// Iceberg compatibility support
     IcebergCompatV1,
+    /// Variant type support
+    VariantType,
+    /// Preview variant type support
+    VariantTypePreview,
+    /// Preview shredded variant support
+    VariantShreddingPreview,
+    /// Support for materializing partition column values into data files.
     MaterializePartitionColumns,
 }
 
@@ -627,6 +800,8 @@ impl FromStr for TableFeatures {
             "columnMapping" => Ok(TableFeatures::ColumnMapping),
             "deletionVectors" => Ok(TableFeatures::DeletionVectors),
             "timestampNtz" => Ok(TableFeatures::TimestampWithoutTimezone),
+            #[cfg(feature = "nanosecond-timestamps")]
+            "timestampNanos" => Ok(TableFeatures::TimestampNanos),
             "v2Checkpoint" => Ok(TableFeatures::V2Checkpoint),
             "appendOnly" => Ok(TableFeatures::AppendOnly),
             "invariants" => Ok(TableFeatures::Invariants),
@@ -637,6 +812,9 @@ impl FromStr for TableFeatures {
             "rowTracking" => Ok(TableFeatures::RowTracking),
             "domainMetadata" => Ok(TableFeatures::DomainMetadata),
             "icebergCompatV1" => Ok(TableFeatures::IcebergCompatV1),
+            "variantType" => Ok(TableFeatures::VariantType),
+            "variantType-preview" => Ok(TableFeatures::VariantTypePreview),
+            "variantShredding-preview" => Ok(TableFeatures::VariantShreddingPreview),
             "materializePartitionColumns" => Ok(TableFeatures::MaterializePartitionColumns),
             _ => Err(()),
         }
@@ -649,6 +827,8 @@ impl AsRef<str> for TableFeatures {
             TableFeatures::ColumnMapping => "columnMapping",
             TableFeatures::DeletionVectors => "deletionVectors",
             TableFeatures::TimestampWithoutTimezone => "timestampNtz",
+            #[cfg(feature = "nanosecond-timestamps")]
+            TableFeatures::TimestampNanos => "timestampNanos",
             TableFeatures::V2Checkpoint => "v2Checkpoint",
             TableFeatures::AppendOnly => "appendOnly",
             TableFeatures::Invariants => "invariants",
@@ -659,6 +839,9 @@ impl AsRef<str> for TableFeatures {
             TableFeatures::RowTracking => "rowTracking",
             TableFeatures::DomainMetadata => "domainMetadata",
             TableFeatures::IcebergCompatV1 => "icebergCompatV1",
+            TableFeatures::VariantType => "variantType",
+            TableFeatures::VariantTypePreview => "variantType-preview",
+            TableFeatures::VariantShreddingPreview => "variantShredding-preview",
             TableFeatures::MaterializePartitionColumns => "materializePartitionColumns",
         }
     }
@@ -670,64 +853,63 @@ impl fmt::Display for TableFeatures {
     }
 }
 
-impl TryFrom<&TableFeatures> for TableFeature {
-    type Error = strum::ParseError;
-
-    fn try_from(value: &TableFeatures) -> Result<Self, Self::Error> {
-        TableFeature::try_from(value.as_ref())
+impl From<&TableFeatures> for TableFeature {
+    fn from(value: &TableFeatures) -> Self {
+        TableFeature::from(value.as_ref())
     }
 }
 
 impl TableFeatures {
     /// Convert table feature to respective reader or/and write feature
     pub fn to_reader_writer_features(&self) -> (Option<TableFeature>, Option<TableFeature>) {
-        let feature = TableFeature::try_from(self).ok();
+        let feature = TableFeature::from(self);
+        // Classify features based on their type
+        // Writer-only features
         match feature {
-            Some(feature) => {
-                // Classify features based on their type
-                // Writer-only features
-                match feature {
-                    TableFeature::AppendOnly
-                    | TableFeature::Invariants
-                    | TableFeature::CheckConstraints
-                    | TableFeature::ChangeDataFeed
-                    | TableFeature::GeneratedColumns
-                    | TableFeature::IdentityColumns
-                    | TableFeature::InCommitTimestamp
-                    | TableFeature::RowTracking
-                    | TableFeature::DomainMetadata
-                    | TableFeature::IcebergCompatV1
-                    | TableFeature::IcebergCompatV2
-                    | TableFeature::ClusteredTable
-                    | TableFeature::MaterializePartitionColumns => (None, Some(feature)),
+            TableFeature::AppendOnly
+            | TableFeature::Invariants
+            | TableFeature::CheckConstraints
+            | TableFeature::ChangeDataFeed
+            | TableFeature::GeneratedColumns
+            | TableFeature::IdentityColumns
+            | TableFeature::InCommitTimestamp
+            | TableFeature::RowTracking
+            | TableFeature::DomainMetadata
+            | TableFeature::IcebergCompatV1
+            | TableFeature::IcebergCompatV2
+            | TableFeature::ClusteredTable
+            | TableFeature::MaterializePartitionColumns => (None, Some(feature)),
 
-                    // ReaderWriter features
-                    TableFeature::CatalogManaged
-                    | TableFeature::CatalogOwnedPreview
-                    | TableFeature::ColumnMapping
-                    | TableFeature::DeletionVectors
-                    | TableFeature::TimestampWithoutTimezone
-                    | TableFeature::TypeWidening
-                    | TableFeature::TypeWideningPreview
-                    | TableFeature::V2Checkpoint
-                    | TableFeature::VacuumProtocolCheck
-                    | TableFeature::VariantType
-                    | TableFeature::VariantTypePreview
-                    | TableFeature::VariantShreddingPreview => {
-                        (Some(feature.clone()), Some(feature))
-                    }
+            // ReaderWriter features
+            TableFeature::CatalogManaged
+            | TableFeature::CatalogOwnedPreview
+            | TableFeature::ColumnMapping
+            | TableFeature::DeletionVectors
+            | TableFeature::TimestampWithoutTimezone
+            | TableFeature::TypeWidening
+            | TableFeature::TypeWideningPreview
+            | TableFeature::V2Checkpoint
+            | TableFeature::VacuumProtocolCheck
+            | TableFeature::VariantType
+            | TableFeature::VariantTypePreview
+            | TableFeature::VariantShreddingPreview => (Some(feature.clone()), Some(feature)),
 
-                    // Unknown features
-                    TableFeature::Unknown(_) => (None, None),
-                }
+            // Optional ReaderWriter features
+            #[cfg(feature = "nanosecond-timestamps")]
+            TableFeature::TimestampNanos => (Some(feature.clone()), Some(feature)),
+
+            // Unknown features
+            TableFeature::Unknown(_) => (None, None),
+            others => {
+                panic!("This table has unsupported table features: {others:?}");
             }
-            None => (None, None),
         }
     }
 }
 
 ///Storage type of deletion vector
 #[derive(Serialize, Deserialize, Copy, Clone, Debug, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum StorageType {
     /// Stored at relative path derived from a UUID.
     #[serde(rename = "u")]
@@ -807,6 +989,30 @@ pub struct DeletionVectorDescriptor {
     pub cardinality: i64,
 }
 
+impl TryFrom<DeletionVectorDescriptor>
+    for delta_kernel::actions::deletion_vector::DeletionVectorDescriptor
+{
+    type Error = delta_kernel::KernelError;
+
+    fn try_from(dv: DeletionVectorDescriptor) -> Result<Self, Self::Error> {
+        use delta_kernel::actions::deletion_vector::DeletionVectorStorageType;
+
+        let storage_type = match dv.storage_type {
+            StorageType::UuidRelativePath => DeletionVectorStorageType::PersistedRelative,
+            StorageType::Inline => DeletionVectorStorageType::Inline,
+            StorageType::AbsolutePath => DeletionVectorStorageType::PersistedAbsolute,
+        };
+
+        Self::try_new(
+            storage_type,
+            dv.path_or_inline_dv,
+            dv.offset,
+            dv.size_in_bytes,
+            dv.cardinality,
+        )
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 /// Defines an add action
@@ -861,18 +1067,18 @@ pub struct Add {
 #[serde(rename_all = "camelCase")]
 pub struct Remove {
     /// A relative path to a data file from the root of the table or an absolute path to a file
-    /// that should be added to the table. The path is a URI as specified by
+    /// that should be removed from the table. The path is a URI as specified by
     /// [RFC 2396 URI Generic Syntax], which needs to be decoded to get the data file path.
     ///
     /// [RFC 2396 URI Generic Syntax]: https://www.ietf.org/rfc/rfc2396.txt
     #[serde(with = "serde_path")]
     pub path: String,
 
-    /// When `false` the logical file must already be present in the table or the records
-    /// in the added file must be contained in one or more remove actions in the same version.
+    /// When `false` the records in the removed file must be contained
+    /// in one or more add file actions in the same version
     pub data_change: bool,
 
-    /// The time this logical file was created, as milliseconds since the epoch.
+    /// The time the deletion occurred, represented as milliseconds since the epoch
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deletion_timestamp: Option<i64>,
 
@@ -892,7 +1098,7 @@ pub struct Remove {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<HashMap<String, Option<String>>>,
 
-    /// Information about deletion vector (DV) associated with this add action
+    /// Information about deletion vector (DV) associated with this remove action
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deletion_vector: Option<DeletionVectorDescriptor>,
 
@@ -967,7 +1173,7 @@ impl Transaction {
 }
 
 /// The commitInfo is a fairly flexible action within the delta specification, where arbitrary data can be stored.
-/// However the reference implementation as well as delta-rs store useful information that may for instance
+/// However, the reference implementation as well as delta-rs store useful information that may for instance
 /// allow us to be more permissive in commit conflict resolution.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -975,6 +1181,10 @@ pub struct CommitInfo {
     /// Timestamp in millis when the commit was created
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<i64>,
+
+    /// Same as timestamp above, but cooler
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_commit_timestamp: Option<i64>,
 
     /// Id of the user invoking the commit
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -994,7 +1204,7 @@ pub struct CommitInfo {
 
     /// Version of the table when the operation was started
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub read_version: Option<i64>,
+    pub read_version: Option<Version>,
 
     /// The isolation level of the commit
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1007,6 +1217,10 @@ pub struct CommitInfo {
     /// Delta engine which created the commit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub engine_info: Option<String>,
+
+    /// Unique identifier of the transaction that created the commit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub txn_id: Option<String>,
 
     /// Additional provenance information for the commit
     #[serde(flatten, default)]
@@ -1070,6 +1284,7 @@ pub struct Sidecar {
 #[derive(Serialize, Deserialize, Debug, Copy, Clone, PartialEq, Eq)]
 /// The isolation level applied during transaction
 #[derive(Default)]
+#[non_exhaustive]
 pub enum IsolationLevel {
     /// The strongest isolation level. It ensures that committed write operations
     /// and all reads are Serializable. Operations are allowed as long as there
@@ -1121,7 +1336,8 @@ impl FromStr for IsolationLevel {
 pub(crate) mod serde_path {
     use std::str::Utf8Error;
 
-    use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, percent_encode};
+    use percent_encoding::percent_decode_str;
+    use percent_encoding_rfc3986::{AsciiSet, CONTROLS, utf8_percent_encode};
     use serde::{self, Deserialize, Deserializer, Serialize, Serializer};
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -1145,9 +1361,14 @@ pub(crate) mod serde_path {
     pub const _DELIMITER_BYTE: u8 = _DELIMITER.as_bytes()[0];
 
     /// Characters we want to encode.
+    ///
+    /// Paths are URIs, so the hierarchy delimiter stays literal. Partition values are single
+    /// strings and go through the stricter set in [`crate::kernel::scalars`] instead.
     const INVALID: &AsciiSet = &CONTROLS
         // The delimiter we are reserving for internal hierarchy
         // .add(DELIMITER_BYTE)
+        // RFC 2396 excludes the space from URIs and CONTROLS does not cover it, see #4304
+        .add(b' ')
         // Characters AWS recommends avoiding for object keys
         // https://docs.aws.amazon.com/AmazonS3/latest/dev/UsingMetadata.html
         .add(b'\\')
@@ -1171,12 +1392,29 @@ pub(crate) mod serde_path {
         .add(b'*')
         .add(b'?');
 
-    fn encode_path(path: &str) -> String {
-        percent_encode(path.as_bytes(), INVALID).to_string()
+    pub(crate) fn encode_path(path: &str) -> String {
+        utf8_percent_encode(path, INVALID).to_string()
     }
 
+    // rfc3986's percent_decode_str is fallible, so decoding stays on the url spec crate.
     pub fn decode_path(path: &str) -> Result<String, Utf8Error> {
         Ok(percent_decode_str(path).decode_utf8()?.to_string())
+    }
+}
+
+/// Determine required writer features for a given writer version
+pub(crate) fn writer_features_for_version(
+    writer_version: i32,
+) -> Option<Vec<delta_kernel::table_features::TableFeature>> {
+    if writer_version >= 7 {
+        // For writer version 7+, include common features
+        Some(vec![
+            delta_kernel::table_features::TableFeature::Invariants,
+            delta_kernel::table_features::TableFeature::AppendOnly,
+        ])
+    } else {
+        // No special features needed for older versions
+        None
     }
 }
 
@@ -1189,6 +1427,40 @@ mod tests {
     fn test_primitive() {
         let types: PrimitiveType = serde_json::from_str("\"string\"").unwrap();
         println!("{types:?}");
+    }
+
+    fn nested_in_maps(dtype: DataType) -> Vec<DataType> {
+        use delta_kernel::schema::{ArrayType, MapType};
+        let map_key = DataType::Map(Box::new(MapType::new(
+            dtype.clone(),
+            DataType::STRING,
+            true,
+        )));
+        let map_value = DataType::Map(Box::new(MapType::new(DataType::STRING, dtype, true)));
+        let array_of_map = DataType::Array(Box::new(ArrayType::new(map_value.clone(), true)));
+        vec![map_key, map_value, array_of_map]
+    }
+
+    #[test]
+    fn test_contains_timestampntz_in_map() {
+        for dtype in nested_in_maps(DataType::TIMESTAMP_NTZ) {
+            let field = StructField::nullable("c", dtype.clone());
+            assert!(contains_timestampntz(std::iter::once(&field)), "{dtype:?}");
+        }
+        let field = StructField::nullable("c", nested_in_maps(DataType::TIMESTAMP).remove(0));
+        assert!(!contains_timestampntz(std::iter::once(&field)));
+    }
+
+    #[cfg(feature = "nanosecond-timestamps")]
+    #[test]
+    fn test_contains_timestamp_nanos_in_map() {
+        for dtype in nested_in_maps(DataType::TIMESTAMP_NANOS_NTZ) {
+            let field = StructField::nullable("c", dtype.clone());
+            assert!(
+                contains_timestamp_nanos(std::iter::once(&field)),
+                "{dtype:?}"
+            );
+        }
     }
 
     #[test]
@@ -1222,6 +1494,383 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_serialize_add_path_encodes_space() {
+        let add = Add {
+            path: "year=2021/part 0.parquet".to_string(),
+            ..Default::default()
+        };
+
+        let value = serde_json::to_value(&add).unwrap();
+        assert_eq!(value["path"], "year=2021/part%200.parquet");
+    }
+
+    #[test]
+    fn test_serialize_remove_and_cdc_path_encodes_space() {
+        let remove = Remove {
+            path: "part 1.parquet".to_string(),
+            ..Default::default()
+        };
+        let cdc = AddCDCFile {
+            path: "_change_data/part 2.parquet".to_string(),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            serde_json::to_value(&remove).unwrap()["path"],
+            "part%201.parquet"
+        );
+        assert_eq!(
+            serde_json::to_value(&cdc).unwrap()["path"],
+            "_change_data/part%202.parquet"
+        );
+    }
+
+    #[test]
+    fn test_serialize_path_preserves_hive_partition_delimiters() {
+        // A path is a multi segment URI, so encoding the delimiter or the `=` of a hive style
+        // directory would point the action at a file that does not exist.
+        let add = Add {
+            path: "year=2020/month=2/day=3/part-00000-abc.snappy.parquet".to_string(),
+            ..Default::default()
+        };
+
+        let value = serde_json::to_value(&add).unwrap();
+        assert_eq!(
+            value["path"],
+            "year=2020/month=2/day=3/part-00000-abc.snappy.parquet"
+        );
+    }
+
+    #[test]
+    fn test_serialize_round_trips_spark_written_path() {
+        // Spark writes this path, see crates/test/tests/data/multi_partitioned_2.
+        // Re-serializing it has to reproduce the same string, because kernel matches removes
+        // against adds on the raw path rather than the decoded one.
+        let path = "bool=false/time=1970-01-02%2008%253A45%253A00/amount=12.000000000000000000/part-00000-12004196-1e98-4a42-a622-a12f05a4578e.c000.snappy.parquet";
+        let raw = serde_json::json!({
+            "path": path,
+            "partitionValues": {},
+            "size": 0,
+            "modificationTime": 0,
+            "dataChange": true
+        });
+
+        let add: Add = serde_json::from_value(raw).unwrap();
+        assert_eq!(serde_json::to_value(&add).unwrap()["path"], path);
+    }
+
+    #[test]
+    fn test_deserialize_path_accepts_unencoded_space() {
+        // Commits written before spaces were encoded have to keep decoding to the same path.
+        let raw = serde_json::json!({
+            "path": "city=New York/part-00000-abc.parquet",
+            "partitionValues": {},
+            "size": 0,
+            "modificationTime": 0,
+            "dataChange": true
+        });
+
+        let add: Add = serde_json::from_value(raw).unwrap();
+        assert_eq!(add.path, "city=New York/part-00000-abc.parquet");
+    }
+
+    #[test]
+    fn test_apply_properties_column_mapping_legacy_versions() {
+        let protocol: Protocol = serde_json::from_value(serde_json::json!({
+            "minReaderVersion": 1,
+            "minWriterVersion": 2,
+        }))
+        .unwrap();
+        let config = HashMap::from([("delta.columnMapping.mode".to_string(), "name".to_string())]);
+
+        let protocol = protocol
+            .apply_properties_to_protocol(&config, true)
+            .unwrap();
+
+        assert_eq!(protocol.min_reader_version(), 2);
+        assert_eq!(protocol.min_writer_version(), 5);
+    }
+
+    #[test]
+    fn test_apply_properties_column_mapping_table_features() {
+        // On a table-features protocol (reader v3 / writer v7), column mapping is a ReaderWriter
+        // feature and must be declared in both the reader and writer feature lists.
+        let protocol: Protocol = serde_json::from_value(serde_json::json!({
+            "minReaderVersion": 3,
+            "minWriterVersion": 7,
+            "readerFeatures": [],
+            "writerFeatures": [],
+        }))
+        .expect("Failed to initialize a new Protocol");
+        let config = HashMap::from([("delta.columnMapping.mode".to_string(), "name".to_string())]);
+
+        let protocol = protocol
+            .apply_properties_to_protocol(&config, true)
+            .expect("Failed to apply properties to protocol");
+
+        assert_eq!(protocol.min_reader_version(), 3);
+        assert_eq!(protocol.min_writer_version(), 7);
+        assert!(
+            protocol
+                .reader_features()
+                .unwrap()
+                .contains(&TableFeature::ColumnMapping),
+            "readerFeatures should contain ColumnMapping, got: {:?}",
+            protocol.reader_features()
+        );
+        assert!(
+            protocol
+                .writer_features()
+                .unwrap()
+                .contains(&TableFeature::ColumnMapping),
+            "writerFeatures should contain ColumnMapping, got: {:?}",
+            protocol.writer_features()
+        );
+    }
+
+    #[test]
+    fn test_apply_properties_does_not_add_unused_variant_type() {
+        // Reader v3 / writer v7 alone must not declare variantType: readers without Variant
+        // support refuse any table that lists it (#4835). Variant columns enable it from the schema.
+        let timestamp_ntz: Protocol = serde_json::from_value(serde_json::json!({
+            "minReaderVersion": 3,
+            "minWriterVersion": 7,
+            "readerFeatures": ["timestampNtz"],
+            "writerFeatures": ["timestampNtz"],
+        }))
+        .unwrap();
+        let legacy: Protocol = serde_json::from_value(serde_json::json!({
+            "minReaderVersion": 1,
+            "minWriterVersion": 2,
+        }))
+        .unwrap();
+        let cases = [
+            (timestamp_ntz, HashMap::new()),
+            (
+                legacy,
+                HashMap::from([
+                    ("delta.minReaderVersion".to_string(), "3".to_string()),
+                    ("delta.minWriterVersion".to_string(), "7".to_string()),
+                ]),
+            ),
+        ];
+
+        for (protocol, config) in cases {
+            let protocol = protocol
+                .apply_properties_to_protocol(&config, true)
+                .unwrap();
+
+            assert_eq!(protocol.min_reader_version(), 3);
+            assert_eq!(protocol.min_writer_version(), 7);
+            for features in [protocol.reader_features(), protocol.writer_features()] {
+                assert!(
+                    !features.is_some_and(|f| f.contains(&TableFeature::VariantType)),
+                    "variantType should not be added without a variant column, got: {features:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_apply_properties_column_mapping_independent_reader_writer() {
+        let protocol: Protocol = serde_json::from_value(serde_json::json!({
+            "minReaderVersion": 1,
+            "minWriterVersion": 7,
+            "writerFeatures": [],
+        }))
+        .unwrap();
+        let config = HashMap::from([("delta.columnMapping.mode".to_string(), "name".to_string())]);
+
+        let protocol = protocol
+            .apply_properties_to_protocol(&config, true)
+            .unwrap();
+
+        assert_eq!(protocol.min_reader_version(), 2);
+        assert_eq!(protocol.min_writer_version(), 7);
+        assert!(
+            protocol
+                .writer_features()
+                .as_ref()
+                .is_some_and(|f| f.contains(&TableFeature::ColumnMapping)),
+            "writerFeatures should be upgraded to include ColumnMapping, got: {protocol:?}",
+        );
+        assert!(
+            !protocol
+                .writer_features()
+                .unwrap()
+                .contains(&TableFeature::Invariants),
+            "writerFeatures should NOT include Invariants, got: {:?}",
+            protocol.writer_features()
+        );
+        assert!(
+            !protocol
+                .reader_features()
+                .map(|f| f.contains(&TableFeature::ColumnMapping))
+                .unwrap_or(false),
+            "reader side should remain legacy, got: {:?}",
+            protocol.reader_features()
+        );
+    }
+
+    /// Builds the reader 3 / writer 7 protocol that lists exactly the given features, to spell out
+    /// the protocol an upgrade to table features is expected to produce
+    fn table_features_protocol(
+        reader_features: impl IntoIterator<Item = TableFeature>,
+        writer_features: impl IntoIterator<Item = TableFeature>,
+    ) -> ProtocolInner {
+        ProtocolInner {
+            min_reader_version: 3,
+            min_writer_version: 7,
+            reader_features: Some(reader_features.into_iter().collect()),
+            writer_features: Some(writer_features.into_iter().collect()),
+        }
+    }
+
+    /// Table properties that enable deletion vectors, the most common way a legacy protocol is
+    /// moved to table features, for passing to `apply_properties_to_protocol`
+    fn enable_deletion_vectors() -> HashMap<String, String> {
+        HashMap::from([(
+            "delta.enableDeletionVectors".to_string(),
+            "true".to_string(),
+        )])
+    }
+
+    #[test]
+    fn test_enable_deletion_vectors_keeps_legacy_implied_features() {
+        use TableFeature::*;
+        let writer_4_features = [
+            AppendOnly,
+            Invariants,
+            CheckConstraints,
+            ChangeDataFeed,
+            GeneratedColumns,
+            DeletionVectors,
+        ];
+        let table_features =
+            table_features_protocol([DeletionVectors], [AppendOnly, Invariants, DeletionVectors]);
+        let cases = [
+            ((1, 2), table_features.clone()),
+            (
+                (1, 3),
+                table_features_protocol(
+                    [DeletionVectors],
+                    [AppendOnly, Invariants, CheckConstraints, DeletionVectors],
+                ),
+            ),
+            (
+                (1, 4),
+                table_features_protocol([DeletionVectors], writer_4_features.clone()),
+            ),
+            (
+                (1, 5),
+                table_features_protocol([DeletionVectors], writer_4_features.clone()),
+            ),
+            (
+                (2, 5),
+                table_features_protocol(
+                    [ColumnMapping, DeletionVectors],
+                    writer_4_features.clone().into_iter().chain([ColumnMapping]),
+                ),
+            ),
+            (
+                (2, 6),
+                table_features_protocol(
+                    [ColumnMapping, DeletionVectors],
+                    writer_4_features
+                        .clone()
+                        .into_iter()
+                        .chain([ColumnMapping, IdentityColumns]),
+                ),
+            ),
+        ];
+        let cases = cases
+            .into_iter()
+            .map(|((reader, writer), expected)| (ProtocolInner::new(reader, writer), expected))
+            .chain([(table_features.clone(), table_features)]);
+
+        for (protocol, expected) in cases {
+            let upgraded = protocol
+                .clone()
+                .apply_properties_to_protocol(&enable_deletion_vectors(), true)
+                .unwrap();
+            assert_eq!(upgraded, expected, "upgrading {protocol:?}");
+            let upgraded_again = upgraded
+                .apply_properties_to_protocol(&enable_deletion_vectors(), true)
+                .unwrap();
+            assert_eq!(upgraded_again, expected, "upgrading {protocol:?} twice");
+        }
+    }
+
+    #[test]
+    fn test_every_table_features_upgrade_keeps_column_mapping() {
+        let column_mapped = || ProtocolInner::new(2, 5);
+        let min_versions = HashMap::from([
+            ("delta.minReaderVersion".to_string(), "3".to_string()),
+            ("delta.minWriterVersion".to_string(), "7".to_string()),
+        ]);
+        let timestamp_ntz_schema =
+            StructType::try_new([StructField::new("ts", DataType::TIMESTAMP_NTZ, true)]).unwrap();
+        let upgrades = [
+            column_mapped()
+                .append_reader_features([TableFeature::DeletionVectors])
+                .append_writer_features([TableFeature::DeletionVectors]),
+            column_mapped()
+                .apply_column_metadata_to_protocol(&timestamp_ntz_schema)
+                .unwrap(),
+            column_mapped()
+                .apply_properties_to_protocol(&min_versions, true)
+                .unwrap(),
+            ProtocolInner {
+                min_reader_version: 2,
+                min_writer_version: 7,
+                reader_features: None,
+                writer_features: Some(HashSet::from([TableFeature::ColumnMapping])),
+            }
+            .apply_properties_to_protocol(&enable_deletion_vectors(), true)
+            .unwrap(),
+        ];
+
+        for upgraded in upgrades {
+            assert_eq!(
+                (upgraded.min_reader_version, upgraded.min_writer_version),
+                (3, 7)
+            );
+            for features in [&upgraded.reader_features, &upgraded.writer_features] {
+                assert!(
+                    features
+                        .as_ref()
+                        .is_some_and(|f| f.contains(&TableFeature::ColumnMapping)),
+                    "columnMapping missing from {upgraded:?}"
+                );
+            }
+        }
+
+        let writer_only = column_mapped().append_writer_features([TableFeature::AppendOnly]);
+        assert_eq!(writer_only.min_reader_version, 2);
+        assert_eq!(writer_only.reader_features, None);
+        assert!(
+            writer_only
+                .writer_features
+                .as_ref()
+                .is_some_and(|f| f.contains(&TableFeature::ColumnMapping)),
+            "columnMapping missing from {writer_only:?}"
+        );
+    }
+
+    #[test]
+    fn test_legacy_protocol_without_table_features_upgrade_is_unchanged() {
+        let properties = HashMap::from([
+            ("delta.enableChangeDataFeed".to_string(), "true".to_string()),
+            ("delta.appendOnly".to_string(), "true".to_string()),
+        ]);
+        let unchanged = ProtocolInner::new(2, 5)
+            .apply_properties_to_protocol(&properties, true)
+            .unwrap()
+            .move_table_properties_into_features(&properties);
+        assert_eq!(unchanged, ProtocolInner::new(2, 5));
+    }
+
     // #[test]
     // fn test_deletion_vector_read() {
     //     let store = Arc::new(LocalFileSystem::new());
@@ -1242,4 +1891,21 @@ mod tests {
     //     let found = tree_map.iter().collect::<Vec<_>>();
     //     assert_eq!(found, expected)
     // }
+    #[test]
+    fn test_set_table_properties_does_not_add_unused_writer_features() {
+        let mut proto = ProtocolInner::new(3, 7);
+        proto.writer_features = Some(HashSet::from([TableFeature::TimestampWithoutTimezone]));
+        proto.reader_features = Some(HashSet::from([TableFeature::TimestampWithoutTimezone]));
+
+        let mut props = HashMap::new();
+        props.insert("my.prop".to_string(), "1".to_string());
+
+        let result = proto.apply_properties_to_protocol(&props, false).unwrap();
+
+        assert_eq!(result.min_writer_version, 7);
+        assert_eq!(
+            result.writer_features.unwrap(),
+            HashSet::from([TableFeature::TimestampWithoutTimezone])
+        );
+    }
 }

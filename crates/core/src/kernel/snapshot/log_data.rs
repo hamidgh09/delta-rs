@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use delta_kernel::actions::{Metadata, Protocol};
+use delta_kernel::engine::arrow_conversion::TryIntoKernel;
 use delta_kernel::expressions::{Scalar, StructData};
 use delta_kernel::table_configuration::TableConfiguration;
 use delta_kernel::table_properties::TableProperties;
@@ -83,10 +84,12 @@ impl<'a> LogDataHandler<'a> {
     }
 
     /// The number of files in the log data.
+    /// Returns the total number of files represented across all underlying record batches.
     pub fn num_files(&self) -> usize {
         self.data.iter().map(|batch| batch.num_rows()).sum()
     }
 
+    /// Iterate over each file as a [`LogicalFileView`] without materializing all of them at once.
     pub fn iter(&self) -> impl Iterator<Item = LogicalFileView> + '_ {
         self.data.iter().flat_map(|batch| {
             (0..batch.num_rows()).map(move |idx| LogicalFileView::new(batch.clone(), idx))
@@ -99,7 +102,8 @@ impl IntoIterator for LogDataHandler<'_> {
     type IntoIter = Box<dyn Iterator<Item = Self::Item>>;
 
     fn into_iter(self) -> Self::IntoIter {
-        Box::new(self.data.to_vec().into_iter().flat_map(|batch| {
+        let owned = self.data.to_vec();
+        Box::new(owned.into_iter().flat_map(|batch| {
             (0..batch.num_rows()).map(move |idx| LogicalFileView::new(batch.clone(), idx))
         }))
     }
@@ -108,278 +112,31 @@ impl IntoIterator for LogDataHandler<'_> {
 #[cfg(feature = "datafusion")]
 mod datafusion {
     use std::collections::HashSet;
-    use std::sync::{Arc, LazyLock};
+    use std::sync::Arc;
 
     use ::datafusion::common::Column;
-    use ::datafusion::common::DataFusionError;
     use ::datafusion::common::scalar::ScalarValue;
-    use ::datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
-    use ::datafusion::functions_aggregate::min_max::{MaxAccumulator, MinAccumulator};
     use ::datafusion::physical_optimizer::pruning::PruningStatistics;
-    use ::datafusion::physical_plan::Accumulator;
     use arrow::compute::concat;
-    use arrow_arith::aggregate::sum;
-    use arrow_array::{Array, RecordBatch, StringArray, StructArray};
-    use arrow_array::{ArrayRef, BooleanArray, Int64Array, UInt64Array};
+    use arrow_array::{Array, StringArray};
+    use arrow_array::{ArrayRef, BooleanArray, UInt64Array};
     use arrow_schema::DataType as ArrowDataType;
+    use delta_kernel::EvaluationHandler;
     use delta_kernel::expressions::Expression;
     use delta_kernel::schema::{DataType, PrimitiveType};
-    use delta_kernel::{EvaluationHandler, ExpressionEvaluator};
     use itertools::Itertools;
 
     use super::*;
     use crate::kernel::arrow::engine_ext::ExpressionEvaluatorExt as _;
-    use crate::kernel::arrow::extract::{extract_and_cast_opt, extract_column};
     use crate::{DeltaResult, DeltaTableError};
 
     use crate::kernel::ARROW_HANDLER;
-    use crate::kernel::arrow::extract::extract_and_cast;
-
-    const COL_NUM_RECORDS: &str = "numRecords";
-    const COL_MIN_VALUES: &str = "minValues";
-    const COL_MAX_VALUES: &str = "maxValues";
-    const COL_NULL_COUNT: &str = "nullCount";
-
-    #[derive(Debug, Default, Clone)]
-    enum AccumulatorType {
-        Min,
-        Max,
-        #[default]
-        Unused,
-    }
-    // TODO validate this works with "wide and narrow" builds / stats
-
-    /// Helper for processing data from the materialized Delta log.
-    struct FileStatsAccessor<'a> {
-        sizes: &'a Int64Array,
-        stats: &'a StructArray,
-    }
-
-    impl<'a> FileStatsAccessor<'a> {
-        pub(crate) fn try_new(data: &'a RecordBatch) -> DeltaResult<Self> {
-            let sizes = extract_and_cast::<Int64Array>(data, "size")?;
-            let stats = extract_and_cast::<StructArray>(data, "stats_parsed")?;
-            Ok(Self { sizes, stats })
-        }
-    }
-
-    impl FileStatsAccessor<'_> {
-        fn collect_count(&self, name: &str) -> Precision<usize> {
-            let num_records = extract_and_cast_opt::<Int64Array>(self.stats, name);
-            if let Some(num_records) = num_records {
-                if num_records.is_empty() {
-                    Precision::Exact(0)
-                } else if let Some(null_count_mulls) = num_records.nulls() {
-                    if null_count_mulls.null_count() > 0 {
-                        Precision::Absent
-                    } else {
-                        sum(num_records)
-                            .map(|s| Precision::Exact(s as usize))
-                            .unwrap_or(Precision::Absent)
-                    }
-                } else {
-                    sum(num_records)
-                        .map(|s| Precision::Exact(s as usize))
-                        .unwrap_or(Precision::Absent)
-                }
-            } else {
-                Precision::Absent
-            }
-        }
-
-        fn column_bounds(
-            &self,
-            path_step: &str,
-            name: &str,
-            fun_type: AccumulatorType,
-        ) -> Precision<ScalarValue> {
-            let mut path = name.split('.');
-            let array = if let Ok(array) = extract_column(self.stats, path_step, &mut path) {
-                array
-            } else {
-                return Precision::Absent;
-            };
-
-            if array.data_type().is_primitive() {
-                let accumulator: Option<Box<dyn Accumulator>> = match fun_type {
-                    AccumulatorType::Min => MinAccumulator::try_new(array.data_type())
-                        .map_or(None, |a| Some(Box::new(a))),
-                    AccumulatorType::Max => MaxAccumulator::try_new(array.data_type())
-                        .map_or(None, |a| Some(Box::new(a))),
-                    _ => None,
-                };
-
-                if let Some(mut accumulator) = accumulator {
-                    return accumulator
-                        .update_batch(&[array.clone()])
-                        .ok()
-                        .and_then(|_| accumulator.evaluate().ok())
-                        .map(Precision::Exact)
-                        .unwrap_or(Precision::Absent);
-                }
-
-                return Precision::Absent;
-            }
-
-            match array.data_type() {
-                ArrowDataType::Struct(fields) => fields
-                    .iter()
-                    .map(|f| {
-                        self.column_bounds(
-                            path_step,
-                            &format!("{name}.{}", f.name()),
-                            fun_type.clone(),
-                        )
-                    })
-                    .map(|s| match s {
-                        Precision::Exact(s) => Some(s),
-                        _ => None,
-                    })
-                    .collect::<Option<Vec<_>>>()
-                    .map(|o| {
-                        let arrays = o
-                            .into_iter()
-                            .map(|sv| sv.to_array())
-                            .collect::<Result<Vec<_>, DataFusionError>>()
-                            .unwrap();
-                        let sa = StructArray::new(fields.clone(), arrays, None);
-                        Precision::Exact(ScalarValue::Struct(Arc::new(sa)))
-                    })
-                    .unwrap_or(Precision::Absent),
-                _ => Precision::Absent,
-            }
-        }
-
-        fn num_records(&self) -> Precision<usize> {
-            self.collect_count(COL_NUM_RECORDS)
-        }
-
-        fn total_size_files(&self) -> Precision<usize> {
-            let size = self
-                .sizes
-                .iter()
-                .flat_map(|s| s.map(|s| s as usize))
-                .sum::<usize>();
-            Precision::Inexact(size)
-        }
-
-        fn column_stats(&self, name: impl AsRef<str>) -> DeltaResult<ColumnStatistics> {
-            let null_count_col = format!("{COL_NULL_COUNT}.{}", name.as_ref());
-            let null_count = self.collect_count(&null_count_col);
-
-            let min_value = self.column_bounds(COL_MIN_VALUES, name.as_ref(), AccumulatorType::Min);
-            let min_value = match &min_value {
-                Precision::Exact(value) if value.is_null() => Precision::Absent,
-                // TODO this is a hack, we should not be casting here but rather when we read the checkpoint data.
-                // it seems sometimes the min/max values are stored as nanoseconds and sometimes as microseconds?
-                Precision::Exact(ScalarValue::TimestampNanosecond(a, b)) => Precision::Exact(
-                    ScalarValue::TimestampMicrosecond(a.map(|v| v / 1000), b.clone()),
-                ),
-                _ => min_value,
-            };
-
-            let max_value = self.column_bounds(COL_MAX_VALUES, name.as_ref(), AccumulatorType::Max);
-            let max_value = match &max_value {
-                Precision::Exact(value) if value.is_null() => Precision::Absent,
-                Precision::Exact(ScalarValue::TimestampNanosecond(a, b)) => Precision::Exact(
-                    ScalarValue::TimestampMicrosecond(a.map(|v| v / 1000), b.clone()),
-                ),
-                _ => max_value,
-            };
-
-            Ok(ColumnStatistics {
-                null_count,
-                max_value,
-                min_value,
-                sum_value: Precision::Absent,
-                distinct_count: Precision::Absent,
-                byte_size: Precision::Absent,
-            })
-        }
-    }
-
-    trait StatsExt {
-        fn add(&self, other: &Self) -> Self;
-    }
-
-    impl StatsExt for ColumnStatistics {
-        fn add(&self, other: &Self) -> Self {
-            Self {
-                null_count: self.null_count.add(&other.null_count),
-                max_value: self.max_value.max(&other.max_value),
-                min_value: self.min_value.min(&other.min_value),
-                sum_value: Precision::Absent,
-                distinct_count: self.distinct_count.add(&other.distinct_count),
-                byte_size: Precision::Absent,
-            }
-        }
-    }
+    use crate::kernel::scalars::create_escaped_binary_string;
+    use crate::kernel::snapshot::ceil_timestamps;
 
     impl LogDataHandler<'_> {
-        fn accessors(&self) -> Option<Vec<FileStatsAccessor<'_>>> {
-            self.data
-                .iter()
-                .map(FileStatsAccessor::try_new)
-                .try_collect()
-                .ok()
-        }
-
-        fn num_records(&self) -> Precision<usize> {
-            if let Some(accessors) = self.accessors() {
-                return accessors
-                    .iter()
-                    .map(|a| a.num_records())
-                    .reduce(|acc, num_records| acc.add(&num_records))
-                    .unwrap_or(Precision::Absent);
-            }
-            Precision::Absent
-        }
-
-        fn total_size_files(&self) -> Precision<usize> {
-            if let Some(accessors) = self.accessors() {
-                return accessors
-                    .iter()
-                    .map(|a| a.total_size_files())
-                    .reduce(|acc, size| acc.add(&size))
-                    .unwrap_or(Precision::Absent);
-            }
-            Precision::Absent
-        }
-
-        pub(crate) fn column_stats(&self, name: impl AsRef<str>) -> Option<ColumnStatistics> {
-            if let Some(accessors) = self.accessors() {
-                return accessors
-                    .iter()
-                    .map(|a| a.column_stats(name.as_ref()))
-                    .collect::<Result<Vec<_>, _>>()
-                    .ok()?
-                    .iter()
-                    .fold(None::<ColumnStatistics>, |acc, stats| match (acc, stats) {
-                        (None, stats) => Some(stats.clone()),
-                        (Some(acc), stats) => Some(acc.add(stats)),
-                    });
-            }
-            None
-        }
-
-        pub(crate) fn statistics(&self) -> Option<Statistics> {
-            let num_rows = self.num_records();
-            let total_byte_size = self.total_size_files();
-            let column_statistics = self
-                .config
-                .schema()
-                .fields()
-                .map(|f| self.column_stats(f.name()))
-                .collect::<Option<Vec<_>>>()?;
-            Some(Statistics {
-                num_rows,
-                total_byte_size,
-                column_statistics,
-            })
-        }
-
         fn pick_stats(&self, column: &Column, stats_field: &'static str) -> Option<ArrayRef> {
-            let schema = self.config.schema();
+            let schema = self.config.logical_schema();
             let field = schema.field(&column.name)?;
             // See issue #1214. Binary type does not support natural order which is required for Datafusion to prune
             if field.data_type() == &DataType::Primitive(PrimitiveType::Binary) {
@@ -393,14 +150,21 @@ mod datafusion {
             {
                 Expression::column(["partitionValues_parsed", &column.name])
             } else {
-                Expression::column(["stats_parsed", stats_field, &column.name])
+                let physical_name = field.physical_name(self.config.column_mapping_mode());
+                Expression::column(["stats_parsed", stats_field, physical_name])
             };
+            let data_type = match (stats_field, field.data_type()) {
+                ("nullCount", DataType::Primitive(_)) => DataType::LONG,
+                // Before #4581, delta-rs writers stored wrong null counts for lists and maps.
+                ("nullCount", _) => return None,
+                (_, data_type) => data_type.clone(),
+            };
+            // The materialized batches are the flattened file-level rows, not the nested log
+            // schema, so derive the evaluator's input schema from the batch itself.
+            let batch_schema = self.data.first()?.schema();
+            let input_schema = Arc::new(batch_schema.as_ref().try_into_kernel().ok()?);
             let evaluator = ARROW_HANDLER
-                .new_expression_evaluator(
-                    crate::kernel::models::fields::log_schema_ref().clone(),
-                    expression.into(),
-                    field.data_type().clone(),
-                )
+                .new_expression_evaluator(input_schema, expression.into(), data_type)
                 .ok()?;
 
             let results: Vec<_> = self
@@ -419,6 +183,104 @@ mod datafusion {
             )
             .ok()
         }
+
+        /// Evaluate the raw partition values for a `Binary`-typed partition column.
+        ///
+        /// Unlike [`pick_stats`], this does NOT bail out for binary types: binary values do
+        /// not support natural ordering (so `min_values`/`max_values` must stay `None`) but
+        /// they *do* support exact-match comparison via [`PruningStatistics::contained`].
+        fn pick_binary_partition_values(&self, column: &Column) -> Option<ArrayRef> {
+            let schema = self.config.logical_schema();
+            let field = schema.field(&column.name)?;
+            if field.data_type() != &DataType::Primitive(PrimitiveType::Binary) {
+                return None;
+            }
+            if !self
+                .config
+                .metadata()
+                .partition_columns()
+                .contains(&column.name)
+            {
+                return None;
+            }
+            let expression = Expression::column(["partitionValues_parsed", &column.name]);
+            // The materialized batches are the flattened file-level rows, not the nested log
+            // schema, so derive the evaluator's input schema from the batch itself.
+            let batch_schema = self.data.first()?.schema();
+            let input_schema = Arc::new(batch_schema.as_ref().try_into_kernel().ok()?);
+            let evaluator = ARROW_HANDLER
+                .new_expression_evaluator(
+                    input_schema,
+                    expression.into(),
+                    field.data_type().clone(),
+                )
+                .ok()?;
+            let results: Vec<_> = self
+                .data
+                .iter()
+                .map(|data| -> DeltaResult<_> {
+                    Ok(evaluator.evaluate_arrow(data.clone())?.column(0).clone())
+                })
+                .try_collect()
+                .ok()?;
+            concat(
+                &results
+                    .iter()
+                    .map(|result| result.as_ref())
+                    .collect::<Vec<_>>(),
+            )
+            .ok()
+        }
+
+        /// Evaluate whether each file's binary partition value is a member of `values`.
+        ///
+        /// Returns `false` for a file when its partition value is definitely NOT in `values`
+        /// (safe to prune).  Returns `true` when it matches any value in the set, or when
+        /// the partition value is null (conservative: keep the file).
+        fn contained_binary(
+            &self,
+            column: &Column,
+            values: &HashSet<ScalarValue>,
+        ) -> Option<BooleanArray> {
+            use arrow_array::BinaryArray;
+
+            let partition_values = self.pick_binary_partition_values(column)?;
+            let binary_arr = partition_values.as_any().downcast_ref::<BinaryArray>()?;
+
+            // Binary partition values are serialized into the Delta log as unicode-escape
+            // hex strings (e.g. b"aaa" → "\\u0061\\u0061\\u0061") by
+            // `create_escaped_binary_string`, then parsed back into `Scalar::Binary` by
+            // `PrimitiveType::parse_scalar` via `raw.to_string().into_bytes()`.
+            // This means the stored bytes are the UTF-8 encoding of that escape string,
+            // NOT the original raw bytes.  We must apply the same encoding to the predicate
+            // scalars before comparing so that equality holds.
+            //
+            // Unwrap the dictionary wrapper that `_arrow_schema` adds to binary
+            // partition columns.
+            fn unwrap_binary_scalar(scalar: &ScalarValue) -> Option<Vec<u8>> {
+                match scalar {
+                    ScalarValue::Binary(Some(v)) | ScalarValue::LargeBinary(Some(v)) => {
+                        Some(create_escaped_binary_string(v).into_bytes())
+                    }
+                    ScalarValue::Dictionary(_, inner) => unwrap_binary_scalar(inner),
+                    _ => None,
+                }
+            }
+
+            let encoded_values: Vec<Vec<u8>> =
+                values.iter().filter_map(unwrap_binary_scalar).collect();
+            let mut contains = Vec::with_capacity(binary_arr.len());
+            for i in 0..binary_arr.len() {
+                if binary_arr.is_null(i) {
+                    // Null partition value: conservatively keep the file.
+                    contains.push(true);
+                } else {
+                    let pv: &[u8] = binary_arr.value(i);
+                    contains.push(encoded_values.iter().any(|encoded| encoded == pv));
+                }
+            }
+            Some(BooleanArray::from(contains))
+        }
     }
 
     impl PruningStatistics for LogDataHandler<'_> {
@@ -431,7 +293,16 @@ mod datafusion {
         /// return the maximum values for the named column, if known.
         /// Note: the returned array must contain `num_containers()` rows.
         fn max_values(&self, column: &Column) -> Option<ArrayRef> {
-            self.pick_stats(column, "maxValues")
+            let max = self.pick_stats(column, "maxValues")?;
+            if self
+                .config
+                .metadata()
+                .partition_columns()
+                .contains(&column.name)
+            {
+                return Some(max);
+            }
+            Some(ceil_timestamps(max))
         }
 
         /// return the number of containers (e.g. row groups) being
@@ -455,40 +326,37 @@ mod datafusion {
                 return arrow_cast::cast(counts.as_ref(), &ArrowDataType::UInt64).ok();
             }
             let partition_values = self.pick_stats(column, "__dummy__")?;
-            let row_counts = self.row_counts(column)?;
+            let row_counts = self.row_counts()?;
             let row_counts = row_counts.as_any().downcast_ref::<UInt64Array>()?;
-            let mut null_counts = Vec::with_capacity(partition_values.len());
-            for i in 0..partition_values.len() {
-                let null_count = if partition_values.is_null(i) {
-                    row_counts.value(i)
+            let null_counts = row_counts.iter().enumerate().map(|(i, rows)| {
+                if partition_values.is_null(i) {
+                    rows
                 } else {
-                    0
-                };
-                null_counts.push(null_count);
-            }
-            Some(Arc::new(UInt64Array::from(null_counts)))
+                    Some(0)
+                }
+            });
+            Some(Arc::new(UInt64Array::from_iter(null_counts)))
         }
 
-        /// return the number of rows for the named column in each container
-        /// as an `Option<UInt64Array>`.
+        /// return the number of rows in each container as an `Option<UInt64Array>`.
         ///
         /// Note: the returned array must contain `num_containers()` rows
-        fn row_counts(&self, _column: &Column) -> Option<ArrayRef> {
-            static ROW_COUNTS_EVAL: LazyLock<Arc<dyn ExpressionEvaluator>> = LazyLock::new(|| {
-                ARROW_HANDLER
-                    .new_expression_evaluator(
-                        crate::kernel::models::fields::log_schema_ref().clone(),
-                        Expression::column(["add", "stats_parsed", "numRecords"]).into(),
-                        DataType::Primitive(PrimitiveType::Long),
-                    )
-                    .expect("Failed to create row counts evaluator")
-            });
+        fn row_counts(&self) -> Option<ArrayRef> {
+            let batch_schema = self.data.first()?.schema();
+            let input_schema = Arc::new(batch_schema.as_ref().try_into_kernel().ok()?);
+            let evaluator = ARROW_HANDLER
+                .new_expression_evaluator(
+                    input_schema,
+                    Expression::column(["stats_parsed", "numRecords"]).into(),
+                    DataType::LONG,
+                )
+                .ok()?;
 
             let results: Vec<_> = self
                 .data
                 .iter()
                 .map(|data| -> DeltaResult<_> {
-                    let batch = ROW_COUNTS_EVAL.evaluate_arrow(data.clone())?;
+                    let batch = evaluator.evaluate_arrow(data.clone())?;
                     Ok(arrow_cast::cast(batch.column(0), &ArrowDataType::UInt64)?)
                 })
                 .try_collect()
@@ -513,6 +381,18 @@ mod datafusion {
                     .contains(&column.name)
             {
                 return None;
+            }
+
+            // Binary partition columns support exact-match pruning but not range pruning
+            // (no natural ordering).  Delegate to a dedicated path that bypasses the
+            // ordering guard in `pick_stats`.  See issue #1214.
+            let schema = self.config.logical_schema();
+            if schema
+                .field(&column.name)
+                .map(|f| f.data_type() == &DataType::Primitive(PrimitiveType::Binary))
+                .unwrap_or(false)
+            {
+                return self.contained_binary(column, value);
             }
 
             // Retrieve the partition values for the column
@@ -616,6 +496,76 @@ mod tests {
 mod df_tests {
     use futures::TryStreamExt;
 
+    use crate::delta_datafusion::files_matching_predicate;
+    use ::datafusion::logical_expr::{Expr, col, lit};
+    use std::path::Path;
+
+    /// Paths of the files in a test table that `predicate` does not prune.
+    async fn files_kept(table: &str, predicate: Expr) -> Vec<String> {
+        let path = std::fs::canonicalize(Path::new("../test/tests/data").join(table)).unwrap();
+        let table = crate::open_table(url::Url::from_directory_path(path).unwrap())
+            .await
+            .unwrap();
+        let log_data = table.snapshot().unwrap().log_data();
+        files_matching_predicate(log_data, &[predicate])
+            .unwrap()
+            .map(|add| add.path)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn prune_column_mapped_column() {
+        let files = files_kept(
+            "table_with_column_mapping",
+            col("Super Name").eq(lit("Timothy Lamb")),
+        )
+        .await;
+        assert_eq!(
+            files,
+            ["8v/part-00001-69b4a452-aeac-4ffa-bf5c-a0c2833d05eb.c000.zstd.parquet"]
+        );
+    }
+
+    #[tokio::test]
+    async fn prune_is_null_on_int_column() {
+        let files = files_kept("delta-0.8.0", col("value").is_null()).await;
+        assert!(files.is_empty());
+    }
+
+    #[tokio::test]
+    async fn prune_is_null_on_partition_column() {
+        let files = files_kept("delta-2.2.0-partitioned-types", col("c1").is_null()).await;
+        assert!(files.is_empty());
+    }
+
+    #[tokio::test]
+    async fn keep_null_partition_without_stats() {
+        let files = files_kept("delta-0.8.0-null-partition", col("k").is_null()).await;
+        assert_eq!(
+            files,
+            [
+                "k=__HIVE_DEFAULT_PARTITION__/part-00001-8474ac85-360b-4f58-b3ea-23990c71b932.c000.snappy.parquet"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn keep_list_with_null_element() {
+        // One row `arr = [NULL]`, with the null count an older delta-rs writer gave it.
+        let table = tempfile::tempdir().unwrap();
+        std::fs::create_dir(table.path().join("_delta_log")).unwrap();
+        std::fs::write(
+            table.path().join("_delta_log/00000000000000000000.json"),
+            r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}
+{"metaData":{"id":"x","format":{"provider":"parquet","options":{}},"schemaString":"{\"type\":\"struct\",\"fields\":[{\"name\":\"arr\",\"type\":{\"type\":\"array\",\"elementType\":\"integer\",\"containsNull\":true},\"nullable\":true,\"metadata\":{}}]}","partitionColumns":[],"configuration":{},"createdTime":0}}
+{"add":{"path":"a.parquet","partitionValues":{},"size":1,"modificationTime":0,"dataChange":true,"stats":"{\"numRecords\":1,\"nullCount\":{\"arr\":1}}"}}
+"#,
+        )
+        .unwrap();
+        let files = files_kept(table.path().to_str().unwrap(), col("arr").is_not_null()).await;
+        assert_eq!(files, ["a.parquet"]);
+    }
+
     #[tokio::test]
     async fn read_delta_1_2_1_struct_stats_table() {
         let table_path = std::path::Path::new("../test/tests/data/delta-1.2.1-only-struct-stats");
@@ -672,23 +622,5 @@ mod df_tests {
         //     json_action.min_values().unwrap(),
         //     struct_action.min_values().unwrap()
         // );
-    }
-
-    #[tokio::test]
-    #[ignore = "re-enable once https://github.com/delta-io/delta-kernel-rs/issues/1075 is resolved."]
-    async fn df_stats_delta_1_2_1_struct_stats_table() {
-        let table_path = std::path::Path::new("../test/tests/data/delta-1.2.1-only-struct-stats");
-        let table_uri =
-            url::Url::from_directory_path(std::fs::canonicalize(table_path).unwrap()).unwrap();
-        let table_from_struct_stats = crate::open_table(table_uri).await.unwrap();
-
-        let file_stats = table_from_struct_stats
-            .snapshot()
-            .unwrap()
-            .snapshot()
-            .log_data();
-
-        let col_stats = file_stats.statistics();
-        println!("{col_stats:?}");
     }
 }

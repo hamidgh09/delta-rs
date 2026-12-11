@@ -31,7 +31,9 @@ pub fn to_lazy_table(
     )?))
 }
 pub struct ReaderWrapper {
-    reader: Mutex<Box<dyn RecordBatchReader + Send + 'static>>,
+    /// The reader, or `None` after it's been handed off to a fresh generator.
+    /// A one-shot stream is consumed once.
+    reader: Mutex<Option<Box<dyn RecordBatchReader + Send + 'static>>>,
 }
 
 impl fmt::Debug for ReaderWrapper {
@@ -61,7 +63,7 @@ impl ArrowStreamBatchGenerator {
     pub fn new(array_stream: Box<dyn RecordBatchReader + Send + 'static>) -> Self {
         Self {
             array_stream: ReaderWrapper {
-                reader: Mutex::new(array_stream),
+                reader: Mutex::new(Some(array_stream)),
             },
         }
     }
@@ -81,7 +83,15 @@ impl LazyBatchGenerator for ArrowStreamBatchGenerator {
             )
         })?;
 
-        match stream_reader.next() {
+        let Some(reader) = stream_reader.as_mut() else {
+            return Err(deltalake::datafusion::error::DataFusionError::Execution(
+                "Stream-based generator cannot be reset; the original stream has been consumed. \
+                 Buffer input data if plan re-execution is required."
+                    .to_string(),
+            ));
+        };
+
+        match reader.next() {
             Some(Ok(record_batch)) => Ok(Some(record_batch)),
             Some(Err(err)) => Err(deltalake::datafusion::error::DataFusionError::ArrowError(
                 Box::new(err),
@@ -91,12 +101,21 @@ impl LazyBatchGenerator for ArrowStreamBatchGenerator {
         }
     }
 
+    /// Hands the reader to a new generator on the first call, then leaves an
+    /// [`ExhaustedStreamGenerator`] behind so later calls error instead of
+    /// returning no rows.
     fn reset_state(&self) -> Arc<RwLock<dyn LazyBatchGenerator>> {
-        Arc::new(RwLock::new(ExhaustedStreamGenerator))
+        match self.array_stream.reader.lock() {
+            Ok(mut guard) => match guard.take() {
+                Some(reader) => Arc::new(RwLock::new(ArrowStreamBatchGenerator::new(reader))),
+                None => Arc::new(RwLock::new(ExhaustedStreamGenerator)),
+            },
+            Err(_) => Arc::new(RwLock::new(ExhaustedStreamGenerator)),
+        }
     }
 }
 
-/// Exhausted stream generator (consumed streams cannot be reset).
+/// Generator for exhausted streams that cannot be reset.
 #[derive(Debug)]
 struct ExhaustedStreamGenerator;
 
@@ -165,5 +184,68 @@ pub fn maybe_lazy_cast_reader(
         })
     } else {
         input
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+    use deltalake::arrow::array::{Int32Array, RecordBatchIterator};
+
+    fn sample_reader() -> (Box<dyn RecordBatchReader + Send + 'static>, RecordBatch) {
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int32,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
+        )
+        .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], schema);
+        (Box::new(reader), batch)
+    }
+
+    /// The generator from `reset_state` must yield the original data, not fail
+    /// with "the original stream has been consumed".
+    #[test]
+    fn test_first_execution_succeeds_after_reset_state() {
+        let (reader, expected) = sample_reader();
+        let generator = ArrowStreamBatchGenerator::new(reader);
+
+        // First reset hands the reader to a fresh generator, which must
+        // produce the batch.
+        let fresh = generator.reset_state();
+        let batch = fresh
+            .write()
+            .generate_next_batch()
+            .expect("first execution must succeed after reset_state")
+            .expect("expected a batch from the fresh generator");
+        assert_eq!(batch, expected);
+
+        // Stream is one-shot: the next pull returns end-of-stream.
+        assert!(fresh.write().generate_next_batch().unwrap().is_none());
+    }
+
+    /// A second `reset_state` can't replay a consumed stream, so it must error
+    /// instead of returning no rows.
+    #[test]
+    fn test_second_reset_state_is_exhausted() {
+        let (reader, _) = sample_reader();
+        let generator = ArrowStreamBatchGenerator::new(reader);
+
+        let _first = generator.reset_state();
+        let second = generator.reset_state();
+        let err = second
+            .write()
+            .generate_next_batch()
+            .expect_err("re-executing a consumed stream must error");
+        assert!(
+            err.to_string()
+                .contains("the original stream has been consumed")
+        );
     }
 }

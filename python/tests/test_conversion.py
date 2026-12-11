@@ -47,9 +47,19 @@ from deltalake.writer._conversion import _convert_arro3_schema_to_delta
         ),
         (
             Schema(
+                fields=[Field("foo", DataType.timestamp("us", tz="Europe/Amsterdam"))]
+            ),
+            Schema(fields=[Field("foo", DataType.timestamp("us", tz="UTC"))]),
+        ),
+        (
+            Schema(
                 fields=[Field("foo", DataType.timestamp("ns", tz="Europe/Amsterdam"))]
             ),
             Schema(fields=[Field("foo", DataType.timestamp("us", tz="UTC"))]),
+        ),
+        (
+            Schema(fields=[Field("foo", DataType.timestamp("ns"))]),
+            Schema(fields=[Field("foo", DataType.timestamp("us"))]),
         ),
         # Nullability variations
         (
@@ -390,6 +400,87 @@ def test_schema_conversion(input_schema: Schema, expected_schema: Schema):
     assert expected_schema == _convert_arro3_schema_to_delta(input_schema)
 
 
+@pytest.mark.usefixtures("nanosecond_timestamps_enabled")
+@pytest.mark.parametrize(
+    "input_schema,expected_schema",
+    [
+        # Nanosecond timestamps with a timezone are preserved
+        (
+            Schema(
+                fields=[Field("foo", DataType.timestamp("ns", tz="Europe/Amsterdam"))]
+            ),
+            Schema(fields=[Field("foo", DataType.timestamp("ns", tz="UTC"))]),
+        ),
+        # Nanosecond timestamps without a timezone are also converted to microseconds
+        (
+            Schema(fields=[Field("foo", DataType.timestamp("ns"), nullable=True)]),
+            Schema(fields=[Field("foo", DataType.timestamp("ns"), nullable=True)]),
+        ),
+        # Nanosecond timestamp nested in a struct, with a timezone
+        (
+            Schema(
+                fields=[
+                    Field(
+                        "foo",
+                        DataType.struct(
+                            [
+                                Field("a", DataType.uint64()),
+                                Field(
+                                    "b",
+                                    DataType.timestamp("ns", tz="Europe/Amsterdam"),
+                                ),
+                                Field("c", DataType.uint32()),
+                            ]
+                        ),
+                    )
+                ]
+            ),
+            Schema(
+                fields=[
+                    Field(
+                        "foo",
+                        DataType.struct(
+                            [
+                                Field("a", DataType.int64()),
+                                Field("b", DataType.timestamp("ns", tz="UTC")),
+                                Field("c", DataType.int32()),
+                            ]
+                        ),
+                    )
+                ]
+            ),
+        ),
+        # Field metadata is preserved when keeping nanosecond timestamps
+        (
+            Schema(
+                fields=[
+                    Field(
+                        "bar",
+                        DataType.timestamp("ns", tz="Europe/Amsterdam"),
+                        nullable=True,
+                        metadata={"origin": "sensor_7"},
+                    )
+                ]
+            ),
+            Schema(
+                fields=[
+                    Field(
+                        "bar",
+                        DataType.timestamp("ns", tz="UTC"),
+                        nullable=True,
+                        metadata={"origin": "sensor_7"},
+                    )
+                ]
+            ),
+        ),
+    ],
+)
+def test_schema_conversion_nanoseconds_enabled(
+    input_schema: Schema, expected_schema: Schema
+):
+    assert expected_schema == _convert_arro3_schema_to_delta(input_schema)
+
+
 @pytest.mark.pandas
 def test_merge_casting_table_provider(tmp_path):
     import pandas as pd
@@ -398,7 +489,7 @@ def test_merge_casting_table_provider(tmp_path):
         {
             "a": 1,
             "ts": pd.date_range(
-                "2021-01-01", "2021-01-02", freq="h", tz="America/Chicago"
+                "2021-01-01", "2021-01-02", freq="h", tz="America/Chicago", unit="us"
             ),
         }
     )
@@ -408,7 +499,7 @@ def test_merge_casting_table_provider(tmp_path):
         {
             "a": 2,
             "ts": pd.date_range(
-                "2021-01-01", "2021-01-03", freq="h", tz="America/Chicago"
+                "2021-01-01", "2021-01-03", freq="h", tz="America/Chicago", unit="us"
             ),
         }
     )
@@ -589,6 +680,7 @@ def test_null_conversion_no_field_name():
 
     list_field = converted.field("list_field")
     assert DataType.is_list(list_field.type)
+    assert list_field.type.value_type == DataType.string()
 
 
 @pytest.mark.pandas
@@ -629,5 +721,43 @@ def test_null_conversion_with_struct_types():
     struct_field = converted.field("struct_field")
     assert DataType.is_struct(struct_field.type)
     inner_fields = struct_field.type.fields
-    assert DataType.is_null(inner_fields[0].type)
+    assert inner_fields[0].type == DataType.string()
     assert inner_fields[1].type == DataType.int32()
+
+
+def test_null_conversion_nested_name_collision():
+    source_schema = Schema([Field("s", DataType.struct([Field("s", DataType.null())]))])
+    existing_schema = Schema(
+        [Field("s", DataType.struct([Field("s", DataType.int64())]))]
+    )
+
+    converted = _convert_arro3_schema_to_delta(source_schema, existing_schema)
+
+    assert converted.field("s").type.fields[0].type == DataType.int64()
+
+
+def test_null_conversion_nested_name_collision_no_match():
+    """No matching nested field: stay null instead of reusing the top-level field."""
+    source_schema = Schema([Field("s", DataType.struct([Field("s", DataType.null())]))])
+    existing_schema = Schema([Field("s", DataType.int64())])
+
+    converted = _convert_arro3_schema_to_delta(source_schema, existing_schema)
+
+    assert DataType.is_null(converted.field("s").type.fields[0].type)
+
+
+@pytest.mark.pyarrow
+def test_nested_null_append_to_existing_table(tmp_path: pathlib.Path):
+    import pyarrow as pa
+
+    struct_type = pa.struct([pa.field("s", pa.int64())])
+    write_deltalake(tmp_path, pa.table({"s": pa.array([{"s": 1}], type=struct_type)}))
+
+    nulls = pa.table(
+        {"s": pa.array([{"s": None}], type=pa.struct([pa.field("s", pa.null())]))}
+    )
+    write_deltalake(tmp_path, nulls, mode="append")
+
+    dt = DeltaTable(tmp_path)
+    assert dt.schema().to_arrow().field("s").type == struct_type
+    assert dt.to_pyarrow_table().num_rows == 2
