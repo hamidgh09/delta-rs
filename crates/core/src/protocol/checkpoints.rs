@@ -2,27 +2,18 @@
 
 use std::sync::LazyLock;
 
+use delta_kernel::last_checkpoint_hint::LastCheckpointHint;
 use url::Url;
 
-use arrow::compute::filter_record_batch;
-use arrow_array::{BooleanArray, RecordBatch};
 use chrono::{TimeZone, Utc};
-use delta_kernel::FileMeta;
-use delta_kernel::engine::arrow_data::ArrowEngineData;
-use delta_kernel::engine_data::FilteredEngineData;
 use delta_kernel::snapshot::Snapshot;
 use futures::{StreamExt, TryStreamExt};
-use object_store::ObjectStore;
-use object_store::path::Path;
-use parquet::arrow::AsyncArrowWriter;
-use parquet::arrow::async_writer::ParquetObjectWriter;
 use regex::Regex;
-use tracing::{debug, error};
-use uuid::Uuid;
+use tracing::{debug, error, warn};
 
-use crate::kernel::spawn_blocking_with_span;
-use crate::logstore::{DELTA_LOG_REGEX, LogStore};
-use crate::table::config::TablePropertiesExt as _;
+use crate::kernel::{Version, spawn_blocking_with_span};
+use crate::logstore::{DELTA_LOG_REGEX, LogStore, with_operation};
+use crate::table::config::{TablePropertiesExt as _, TableProperty};
 use crate::{DeltaResult, DeltaTableError};
 use crate::{DeltaTable, open_table_with_version};
 
@@ -30,129 +21,72 @@ static CHECKPOINT_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"_delta_log/(\d{20})\.(checkpoint).*$").unwrap());
 
 /// Creates checkpoint for a given table version, table state and object store
+///
+/// The checkpoint is written to `log_store.write_root_url()` through the store's engine. Inside
+/// an operation scope that is the isolated write target of the operation.
 #[tracing::instrument(skip(log_store), fields(operation = "checkpoint", version = version, table_uri = %log_store.root_url()))]
 pub(crate) async fn create_checkpoint_for(
-    version: u64,
+    version: Version,
     log_store: &dyn LogStore,
-    operation_id: Option<Uuid>,
 ) -> DeltaResult<()> {
-    let table_root = log_store.transaction_url(operation_id)?;
-    let engine = log_store.engine(operation_id);
+    log_store.publish_logs(version).await?;
 
+    let table_root = log_store.write_root_url();
+    let engine = log_store.engine();
+
+    let catalog_log_tail = log_store.catalog_log_tail().await?;
     let task_engine = engine.clone();
     let snapshot = spawn_blocking_with_span(move || {
-        Snapshot::builder_for(table_root)
-            .at_version(version)
-            .build(task_engine.as_ref())
+        let mut builder = Snapshot::builder_for(table_root).at_version(version);
+        if let Some(tail) = catalog_log_tail {
+            builder = builder
+                .with_log_tail(tail.log_tail)
+                .with_max_catalog_version(tail.max_version);
+        }
+        builder.build(task_engine.as_ref())
     })
     .await
     .map_err(|e| DeltaTableError::Generic(e.to_string()))??;
 
-    let cp_writer = snapshot.checkpoint()?;
-
-    let cp_url = cp_writer.checkpoint_path()?;
-    let cp_path = Path::from_url_path(cp_url.path())?;
-    let mut cp_data = cp_writer.checkpoint_data(engine.as_ref())?;
-
-    let (first_batch, mut cp_data) = spawn_blocking_with_span(move || {
-        let Some(first_batch) = cp_data.next() else {
-            return Err(DeltaTableError::Generic("No data".to_string()));
-        };
-        Ok((to_rb(first_batch?)?, cp_data))
-    })
-    .await
-    .map_err(|e| DeltaTableError::Generic(e.to_string()))??;
-
-    let root_store = log_store.root_object_store(operation_id);
-    let object_store_writer = ParquetObjectWriter::new(root_store.clone(), cp_path.clone());
-    let mut writer = AsyncArrowWriter::try_new(object_store_writer, first_batch.schema(), None)?;
-    writer.write(&first_batch).await?;
-
-    // Hold onto the schema used for future batches.
-    // This ensures that each batch is consistent since the kernel will yeet back the data that it
-    // read from prior checkpoints regardless of whether they are identical in schema.
-    //
-    // See: <https://github.com/delta-io/delta-rs/issues/3527>!
-    let checkpoint_schema = first_batch.schema();
-
-    let mut current_batch;
-    loop {
-        (current_batch, cp_data) = spawn_blocking_with_span(move || {
-            let Some(first_batch) = cp_data.next() else {
-                return Ok::<_, DeltaTableError>((None, cp_data));
-            };
-            Ok((Some(to_rb(first_batch?)?), cp_data))
-        })
-        .await
-        .map_err(|e| DeltaTableError::Generic(e.to_string()))??;
-
-        let Some(batch) = current_batch else {
-            break;
-        };
-
-        // If the subsequently yielded batches do not match the first batch written for whatever
-        // reason, attempt to safely cast the batches to ensure a coherent checkpoint parquet file
-        //
-        // See also: <https://github.com/delta-io/delta-rs/issues/3527>
-        let batch = if batch.schema() != checkpoint_schema {
-            crate::cast_record_batch(&batch, checkpoint_schema.clone(), true, true)?
-        } else {
-            batch
-        };
-
-        writer.write(&batch).await?;
+    #[allow(deprecated)]
+    let rle_key = TableProperty::CheckpointUseRunLengthEncoding.as_ref();
+    if snapshot
+        .table_configuration()
+        .metadata()
+        .configuration()
+        .contains_key(rle_key)
+    {
+        warn!("{rle_key} is deprecated and ignored: checkpoint encoding is not configurable");
     }
 
-    let _pq_meta = writer.close().await?;
-    let file_meta = root_store.head(&cp_path).await?;
-    let file_meta = FileMeta {
-        location: cp_url,
-        size: file_meta.size,
-        last_modified: file_meta.last_modified.timestamp_millis(),
-    };
-
-    spawn_blocking_with_span(move || cp_writer.finalize(engine.as_ref(), &file_meta, cp_data))
-        .await
-        .map_err(|e| DeltaTableError::Generic(e.to_string()))??;
-
+    snapshot.checkpoint(engine.as_ref(), None)?;
     Ok(())
-}
-
-fn to_rb(data: FilteredEngineData) -> DeltaResult<RecordBatch> {
-    let (underlying_data, selection_vector) = data.into_parts();
-    let engine_data = ArrowEngineData::try_from_engine_data(underlying_data)?;
-    let predicate = BooleanArray::from(selection_vector);
-    let batch = filter_record_batch(engine_data.record_batch(), &predicate)?;
-    Ok(batch)
 }
 
 /// Creates checkpoint at current table version
-pub async fn create_checkpoint(table: &DeltaTable, operation_id: Option<Uuid>) -> DeltaResult<()> {
-    let snapshot = table.snapshot()?;
-    create_checkpoint_for(
-        snapshot.version() as u64,
-        table.log_store.as_ref(),
-        operation_id,
-    )
-    .await?;
-    Ok(())
+///
+/// The checkpoint is written inside its own operation scope, so on an isolating backend such as
+/// LakeFS it lands on a transaction branch that is merged when the checkpoint is complete.
+pub async fn create_checkpoint(table: &DeltaTable) -> DeltaResult<()> {
+    let version = table.snapshot()?.version();
+    with_operation(&table.log_store(), |log_store| async move {
+        create_checkpoint_for(version, log_store.as_ref()).await
+    })
+    .await
 }
 
 /// Delete expires log files before given version from table. The table log retention is based on
 /// the `logRetentionDuration` property of the Delta Table, 30 days by default.
-pub async fn cleanup_metadata(
-    table: &DeltaTable,
-    operation_id: Option<Uuid>,
-) -> DeltaResult<usize> {
+///
+/// The cleanup runs inside its own operation scope, see [`create_checkpoint`].
+pub async fn cleanup_metadata(table: &DeltaTable) -> DeltaResult<usize> {
     let snapshot = table.snapshot()?;
+    let version = snapshot.version();
     let log_retention_timestamp = Utc::now().timestamp_millis()
         - snapshot.table_config().log_retention_duration().as_millis() as i64;
-    cleanup_expired_logs_for(
-        snapshot.version(),
-        table.log_store.as_ref(),
-        log_retention_timestamp,
-        operation_id,
-    )
+    with_operation(&table.log_store(), |log_store| async move {
+        cleanup_expired_logs_for(version, log_store.as_ref(), log_retention_timestamp).await
+    })
     .await
 }
 
@@ -161,23 +95,41 @@ pub async fn cleanup_metadata(
 /// If it's empty then the table's `enableExpiredLogCleanup` is used.
 pub async fn create_checkpoint_from_table_url_and_cleanup(
     table_url: Url,
-    version: i64,
+    version: Version,
     cleanup: Option<bool>,
-    operation_id: Option<Uuid>,
 ) -> DeltaResult<()> {
     let table = open_table_with_version(table_url, version).await?;
     let snapshot = table.snapshot()?;
-    create_checkpoint_for(version as u64, table.log_store.as_ref(), operation_id).await?;
 
+    let catalog_managed = table.log_store().is_catalog_managed();
+    if catalog_managed && cleanup == Some(true) {
+        return Err(catalog_managed_maintenance_error("metadata cleanup"));
+    }
     let enable_expired_log_cleanup =
         cleanup.unwrap_or_else(|| snapshot.table_config().enable_expired_log_cleanup());
+    let cleanup_logs = snapshot.version() > 0 && enable_expired_log_cleanup && !catalog_managed;
+    let log_retention_timestamp = Utc::now().timestamp_millis()
+        - snapshot.table_config().log_retention_duration().as_millis() as i64;
 
-    if snapshot.version() >= 0 && enable_expired_log_cleanup {
-        let deleted_log_num = cleanup_metadata(&table, operation_id).await?;
-        debug!("Deleted {deleted_log_num:?} log files.");
-    }
+    with_operation(&table.log_store(), |log_store| async move {
+        create_checkpoint_for(version, log_store.as_ref()).await?;
+        if cleanup_logs {
+            let deleted_log_num =
+                cleanup_expired_logs_for(version, log_store.as_ref(), log_retention_timestamp)
+                    .await?;
+            debug!("Deleted {deleted_log_num:?} log files.");
+        }
+        Ok(())
+    })
+    .await
+}
 
-    Ok(())
+pub(crate) fn catalog_managed_maintenance_error(operation: &str) -> DeltaTableError {
+    DeltaTableError::Generic(format!(
+        "{operation} is not allowed on a catalog-managed table: the Delta protocol prohibits \
+         maintenance operations unless the managing catalog explicitly permits the client to \
+         run them"
+    ))
 }
 
 /// Delete expired Delta log files up to a safe checkpoint boundary.
@@ -198,14 +150,19 @@ pub async fn create_checkpoint_from_table_url_and_cleanup(
 ///
 /// See also: https://github.com/delta-io/delta-rs/issues/3692 for background on
 /// why cleanup must align to an existing checkpoint.
+///
+/// Deletes go through `log_store.object_store()`. Callers on a backend that isolates writes
+/// should use [`cleanup_metadata`], which runs the cleanup inside an operation scope.
 pub async fn cleanup_expired_logs_for(
-    mut keep_version: i64,
+    mut keep_version: Version,
     log_store: &dyn LogStore,
     cutoff_timestamp: i64,
-    operation_id: Option<Uuid>,
 ) -> DeltaResult<usize> {
+    if log_store.is_catalog_managed() {
+        return Err(catalog_managed_maintenance_error("metadata cleanup"));
+    }
     debug!("called cleanup_expired_logs_for");
-    let object_store = log_store.object_store(operation_id);
+    let object_store = log_store.object_store();
     let log_path = log_store.log_path();
 
     // List all log entries under _delta_log
@@ -227,7 +184,7 @@ pub async fn cleanup_expired_logs_for(
             DELTA_LOG_REGEX
                 .captures(path)
                 .and_then(|caps| caps.get(1))
-                .and_then(|v| v.as_str().parse::<i64>().ok())
+                .and_then(|v| v.as_str().parse::<Version>().ok())
                 .map(|ver| (ver, m.last_modified.timestamp_millis()))
         })
         .filter(|(_, ts)| *ts >= cutoff_timestamp)
@@ -249,7 +206,7 @@ pub async fn cleanup_expired_logs_for(
             CHECKPOINT_REGEX
                 .captures(path)
                 .and_then(|caps| caps.get(1))
-                .and_then(|v| v.as_str().parse::<i64>().ok())
+                .and_then(|v| v.as_str().parse::<Version>().ok())
         })
         .filter(|ver| *ver <= keep_version)
         .max();
@@ -266,8 +223,8 @@ pub async fn cleanup_expired_logs_for(
     debug!("safe_checkpoint_version: {}", safe_checkpoint_version);
 
     // Step 4: Delete DELTA_LOG files where log_ver < safe_checkpoint_version && ts <= cutoff_timestamp
-    let locations = futures::stream::iter(log_entries.into_iter())
-        .filter_map(|meta: Result<crate::ObjectMeta, _>| async move {
+    let locations = futures::stream::iter(log_entries)
+        .filter_map(move |meta: Result<crate::ObjectMeta, _>| async move {
             let meta = match meta {
                 Ok(m) => m,
                 Err(err) => {
@@ -279,7 +236,7 @@ pub async fn cleanup_expired_logs_for(
             let captures = DELTA_LOG_REGEX.captures(path_str)?;
             let ts = meta.last_modified.timestamp_millis();
             let log_ver_str = captures.get(1).unwrap().as_str();
-            let Ok(log_ver) = log_ver_str.parse::<i64>() else {
+            let Ok(log_ver) = log_ver_str.parse::<Version>() else {
                 return None;
             };
             if log_ver < safe_checkpoint_version && ts <= cutoff_timestamp {
@@ -300,42 +257,79 @@ pub async fn cleanup_expired_logs_for(
     Ok(deleted.len())
 }
 
+/// Parse `_last_checkpoint` JSON bytes into a [`LastCheckpointHint`].
+///
+/// Invalid JSON is logged as a warning and treated as absent so callers can
+/// safely fall back to directory listing. Callers are responsible for their
+/// own I/O and can adapt the parsed result to their needs (e.g., extracting
+/// only the version field).
+pub(crate) fn parse_last_checkpoint_hint(data: &[u8]) -> Option<LastCheckpointHint> {
+    serde_json::from_slice(data)
+        .inspect_err(|e| tracing::warn!("invalid _last_checkpoint JSON: {e}"))
+        .ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use delta_kernel::last_checkpoint_hint::LastCheckpointHint;
-    use object_store::Error;
-    use object_store::path::Path;
-    use tracing::warn;
+    use object_store::{Error as ObjectStoreError, ObjectStore, ObjectStoreExt as _, path::Path};
 
-    use crate::DeltaResult;
     use crate::writer::test_utils::get_delta_schema;
 
     /// Try reading the `_last_checkpoint` file.
     ///
-    /// Note that we typically want to ignore a missing/invalid `_last_checkpoint` file without failing
-    /// the read. Thus, the semantics of this function are to return `None` if the file is not found or
-    /// is invalid JSON. Unexpected/unrecoverable errors are returned as `Err` case and are assumed to
-    /// cause failure.
+    /// Missing or invalid hints are treated as absent so callers can safely fall
+    /// back to directory listing.
     async fn read_last_checkpoint(
         storage: &dyn ObjectStore,
         log_path: &Path,
     ) -> DeltaResult<Option<LastCheckpointHint>> {
         const LAST_CHECKPOINT_FILE_NAME: &str = "_last_checkpoint";
-        let file_path = log_path.child(LAST_CHECKPOINT_FILE_NAME);
+        let file_path = log_path.clone().join(LAST_CHECKPOINT_FILE_NAME);
         let maybe_data = storage.get(&file_path).await;
         let data = match maybe_data {
             Ok(data) => data.bytes().await?,
-            Err(Error::NotFound { .. }) => return Ok(None),
+            Err(ObjectStoreError::NotFound { .. }) => return Ok(None),
             Err(err) => return Err(err.into()),
         };
-        Ok(serde_json::from_slice(&data)
-            .inspect_err(|e| warn!("invalid _last_checkpoint JSON: {e}"))
-            .ok())
+        Ok(parse_last_checkpoint_hint(&data))
     }
 
-    #[tokio::test]
+    #[test]
+    fn test_parse_last_checkpoint_hint_valid() {
+        let json = br#"{"version": 42, "size": 100}"#;
+        let hint = parse_last_checkpoint_hint(json).expect("should parse valid JSON");
+        assert_eq!(hint.version, 42);
+    }
+
+    #[test]
+    fn test_parse_last_checkpoint_hint_invalid_json() {
+        let data = b"not valid json";
+        assert!(parse_last_checkpoint_hint(data).is_none());
+    }
+
+    #[test]
+    fn test_parse_last_checkpoint_hint_empty() {
+        assert!(parse_last_checkpoint_hint(b"").is_none());
+    }
+
+    #[test]
+    fn test_parse_last_checkpoint_hint_missing_required_fields() {
+        // version and size are required by LastCheckpointHint
+        let json = br#"{"version": 1}"#;
+        assert!(parse_last_checkpoint_hint(json).is_none());
+    }
+
+    #[test]
+    fn test_parse_last_checkpoint_hint_extra_fields_ignored() {
+        let json = br#"{"version": 5, "size": 10, "unknownField": true}"#;
+        let hint = parse_last_checkpoint_hint(json).expect("extra fields should be ignored");
+        assert_eq!(hint.version, 5);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_create_checkpoint_for() {
         let table_schema = get_delta_schema();
 
@@ -347,17 +341,56 @@ mod tests {
             .unwrap();
         assert_eq!(table.version(), Some(0));
         assert_eq!(table.snapshot().unwrap().schema().as_ref(), &table_schema);
-        let res = create_checkpoint_for(0, table.log_store.as_ref(), None).await;
+        let res = create_checkpoint_for(0, table.log_store.as_ref()).await;
         assert!(res.is_ok());
 
         // Look at the "files" and verify that the _last_checkpoint has the right version
         let log_path = Path::from("_delta_log");
-        let store = table.log_store().object_store(None);
+        let store = table.log_store().object_store();
         let last_checkpoint = read_last_checkpoint(store.as_ref(), &log_path)
             .await
             .expect("Failed to get the _last_checkpoint")
             .expect("Expected checkpoint hint");
         assert_eq!(last_checkpoint.version, 0);
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn test_create_checkpoint_warns_on_run_length_encoding_property() {
+        #[derive(Clone, Default)]
+        struct Logs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Logs {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_columns(get_delta_schema().fields().cloned())
+            .with_configuration_property(
+                TableProperty::CheckpointUseRunLengthEncoding,
+                Some("false"),
+            )
+            .await
+            .unwrap();
+        create_checkpoint_for(0, table.log_store.as_ref())
+            .await
+            .unwrap();
+
+        let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("delta-rs.checkpoint.useRunLengthEncoding is deprecated"));
     }
 
     #[tokio::test]
@@ -372,7 +405,7 @@ mod tests {
             .unwrap();
         assert_eq!(table.version(), Some(0));
         assert_eq!(table.snapshot().unwrap().schema().as_ref(), &table_schema);
-        match create_checkpoint_for(1, table.log_store.as_ref(), None).await {
+        match create_checkpoint_for(1, table.log_store.as_ref()).await {
             Ok(_) => {
                 /*
                  * If a checkpoint is allowed to be created here, it will use the passed in
@@ -433,7 +466,7 @@ mod tests {
         }
         /// This test validates that a checkpoint can be written and re-read with the minimum viable
         /// Metadata. There was a bug which didn't handle the optionality of createdTime.
-        #[tokio::test]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn test_create_checkpoint_with_metadata() {
             use crate::kernel::new_metadata;
 
@@ -497,17 +530,14 @@ mod tests {
                 "The loaded version of the table is not up to date"
             );
 
-            let res = create_checkpoint_for(
-                table.version().unwrap() as u64,
-                table.log_store.as_ref(),
-                None,
-            )
-            .await;
+            let res =
+                create_checkpoint_for(table.version().unwrap() as u64, table.log_store.as_ref())
+                    .await;
             assert!(res.is_ok());
 
             // Look at the "files" and verify that the _last_checkpoint has the right version
             let log_path = Path::from("_delta_log");
-            let store = table.log_store().object_store(None);
+            let store = table.log_store().object_store();
             let last_checkpoint = read_last_checkpoint(store.as_ref(), &log_path)
                 .await
                 .expect("Failed to get the _last_checkpoint")
@@ -540,7 +570,6 @@ mod tests {
                 table.version().unwrap(),
                 table.log_store().as_ref(),
                 log_retention_timestamp,
-                None,
             )
             .await
             .unwrap();
@@ -548,14 +577,14 @@ mod tests {
             println!("{count:?}");
 
             let path = Path::from("_delta_log/00000000000000000000.json");
-            let res = table.log_store().object_store(None).get(&path).await;
+            let res = table.log_store().object_store().get(&path).await;
             assert!(res.is_ok());
         }
 
-        #[tokio::test]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn test_cleanup_with_checkpoints() {
             let table = setup_table().await;
-            create_checkpoint(&table, None).await.unwrap();
+            create_checkpoint(&table).await.unwrap();
 
             let log_retention_timestamp = (Utc::now().timestamp_millis()
                 + Duration::days(32).num_milliseconds())
@@ -569,7 +598,6 @@ mod tests {
                 table.version().unwrap(),
                 table.log_store().as_ref(),
                 log_retention_timestamp,
-                None,
             )
             .await
             .unwrap();
@@ -577,22 +605,29 @@ mod tests {
 
             let log_store = table.log_store();
 
-            let path = log_store.log_path().child("00000000000000000000.json");
-            let res = table.log_store().object_store(None).get(&path).await;
+            let path = log_store
+                .log_path()
+                .clone()
+                .join("00000000000000000000.json");
+            let res = table.log_store().object_store().get(&path).await;
             assert!(res.is_err());
 
             let path = log_store
                 .log_path()
-                .child("00000000000000000001.checkpoint.parquet");
-            let res = table.log_store().object_store(None).get(&path).await;
+                .clone()
+                .join("00000000000000000001.checkpoint.parquet");
+            let res = table.log_store().object_store().get(&path).await;
             assert!(res.is_ok());
 
-            let path = log_store.log_path().child("00000000000000000001.json");
-            let res = table.log_store().object_store(None).get(&path).await;
+            let path = log_store
+                .log_path()
+                .clone()
+                .join("00000000000000000001.json");
+            let res = table.log_store().object_store().get(&path).await;
             assert!(res.is_ok());
         }
 
-        #[tokio::test]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn test_struct_with_single_list_field() {
             // you need another column otherwise the entire stats struct is empty
             // which also fails parquet write during checkpoint
@@ -629,7 +664,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            create_checkpoint(&table, None).await.unwrap();
+            create_checkpoint(&table).await.unwrap();
         }
 
         #[ignore = "This test is only useful if the batch size has been made small"]
@@ -683,7 +718,7 @@ mod tests {
                 .await?;
 
             let before = table.version();
-            let res = create_checkpoint(&table, None).await;
+            let res = create_checkpoint(&table).await;
             assert!(res.is_ok(), "Failed to create the checkpoint! {res:#?}");
 
             let table = crate::open_table(
@@ -712,7 +747,7 @@ mod tests {
         }
 
         /// <https://github.com/delta-io/delta-rs/issues/3030>
-        #[tokio::test]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn test_create_checkpoint_overwrite() -> DeltaResult<()> {
             use crate::protocol::SaveMode;
             use crate::writer::test_utils::datafusion::get_data_sorted;
@@ -740,7 +775,7 @@ mod tests {
             table.load().await?;
             assert_eq!(table.version(), Some(0));
 
-            create_checkpoint(&table, None).await?;
+            create_checkpoint(&table).await?;
 
             let batch = RecordBatch::try_new(
                 Arc::clone(&get_arrow_schema(&None)),
@@ -771,5 +806,515 @@ mod tests {
             assert_batches_sorted_eq!(&expected, &actual);
             Ok(())
         }
+    }
+
+    mod cleanup_expired_logs_for {
+        use std::collections::HashMap;
+        use std::ops::Range;
+        use std::sync::Arc;
+
+        use bytes::Bytes;
+        use futures::StreamExt;
+        use futures::stream::BoxStream;
+        use object_store::memory::InMemory;
+        use object_store::{
+            CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+            ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+            path::Path,
+        };
+
+        use super::*;
+
+        use crate::logstore::{ObjectStoreRef, StorageConfig, logstore_with};
+
+        #[derive(Debug)]
+        struct MockObjectStoreWithMeta {
+            inner: ObjectStoreRef,
+            meta_overrides: HashMap<Path, ObjectMeta>,
+        }
+
+        impl MockObjectStoreWithMeta {
+            fn with_meta_map(inner: ObjectStoreRef, meta_map: HashMap<Path, ObjectMeta>) -> Self {
+                Self {
+                    inner,
+                    meta_overrides: meta_map,
+                }
+            }
+        }
+
+        impl std::fmt::Display for MockObjectStoreWithMeta {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.inner.fmt(f)
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ObjectStore for MockObjectStoreWithMeta {
+            async fn put_opts(
+                &self,
+                location: &Path,
+                payload: PutPayload,
+                opts: PutOptions,
+            ) -> object_store::Result<PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &Path,
+                opts: PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+
+            async fn get_opts(
+                &self,
+                location: &Path,
+                options: GetOptions,
+            ) -> object_store::Result<GetResult> {
+                self.inner.get_opts(location, options).await
+            }
+
+            async fn get_ranges(
+                &self,
+                location: &Path,
+                ranges: &[Range<u64>],
+            ) -> object_store::Result<Vec<Bytes>> {
+                self.inner.get_ranges(location, ranges).await
+            }
+
+            fn delete_stream(
+                &self,
+                locations: BoxStream<'static, object_store::Result<Path>>,
+            ) -> BoxStream<'static, object_store::Result<Path>> {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&Path>,
+            ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+                let overrides = self.meta_overrides.clone();
+                self.inner
+                    .list(prefix)
+                    .map(move |result| {
+                        result.map(|meta| overrides.get(&meta.location).cloned().unwrap_or(meta))
+                    })
+                    .boxed()
+            }
+
+            fn list_with_offset(
+                &self,
+                prefix: Option<&Path>,
+                offset: &Path,
+            ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+                self.inner.list_with_offset(prefix, offset)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&Path>,
+            ) -> object_store::Result<ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &Path,
+                to: &Path,
+                options: CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+
+            async fn rename_opts(
+                &self,
+                from: &Path,
+                to: &Path,
+                options: RenameOptions,
+            ) -> object_store::Result<()> {
+                self.inner.rename_opts(from, to, options).await
+            }
+        }
+
+        #[tokio::test]
+        async fn test_cleanup_expired_logs_for_when_cutoff_overrides_keep_version()
+        -> DeltaResult<()> {
+            let _ = pretty_env_logger::try_init();
+
+            // setup
+            let url = Url::parse("memory:///").unwrap();
+
+            // Create some objects with dummy data
+            let base_store: ObjectStoreRef = Arc::new(InMemory::new());
+            base_store
+                .put(
+                    &Path::from("_delta_log/00000000000000000000.json"),
+                    vec![].into(),
+                )
+                .await?;
+            base_store
+                .put(
+                    &Path::from("_delta_log/00000000000000000001.json"),
+                    vec![].into(),
+                )
+                .await?;
+            base_store
+                .put(
+                    &Path::from("_delta_log/00000000000000000002.checkpoint.parquet"),
+                    vec![].into(),
+                )
+                .await?;
+            base_store
+                .put(
+                    &Path::from("_delta_log/00000000000000000003.json"),
+                    vec![].into(),
+                )
+                .await?;
+            base_store
+                .put(
+                    &Path::from("_delta_log/00000000000000000004.json"),
+                    vec![].into(),
+                )
+                .await?;
+            base_store
+                .put(
+                    &Path::from("_delta_log/00000000000000000005.checkpoint.parquet"),
+                    vec![].into(),
+                )
+                .await?;
+
+            // Create some object meta for dummy data
+            let mut meta_map = HashMap::new();
+            meta_map.insert(
+                Path::from("_delta_log/00000000000000000000.json"),
+                ObjectMeta {
+                    location: Path::from("_delta_log/00000000000000000000.json"),
+                    last_modified: Utc.timestamp_millis_opt(100).unwrap(),
+                    size: 0,
+                    e_tag: None,
+                    version: None,
+                },
+            );
+            meta_map.insert(
+                Path::from("_delta_log/00000000000000000001.json"),
+                ObjectMeta {
+                    location: Path::from("_delta_log/00000000000000000001.json"),
+                    last_modified: Utc.timestamp_millis_opt(101).unwrap(),
+                    size: 0,
+                    e_tag: None,
+                    version: None,
+                },
+            );
+            meta_map.insert(
+                Path::from("_delta_log/00000000000000000002.checkpoint.parquet"),
+                ObjectMeta {
+                    location: Path::from("_delta_log/00000000000000000002.checkpoint.parquet"),
+                    last_modified: Utc.timestamp_millis_opt(102).unwrap(),
+                    size: 0,
+                    e_tag: None,
+                    version: None,
+                },
+            );
+            meta_map.insert(
+                Path::from("_delta_log/00000000000000000003.json"),
+                ObjectMeta {
+                    location: Path::from("_delta_log/00000000000000000003.json"),
+                    last_modified: Utc.timestamp_millis_opt(103).unwrap(),
+                    size: 0,
+                    e_tag: None,
+                    version: None,
+                },
+            );
+            meta_map.insert(
+                Path::from("_delta_log/00000000000000000004.json"),
+                ObjectMeta {
+                    location: Path::from("_delta_log/00000000000000000004.json"),
+                    last_modified: Utc.timestamp_millis_opt(104).unwrap(),
+                    size: 0,
+                    e_tag: None,
+                    version: None,
+                },
+            );
+            meta_map.insert(
+                Path::from("_delta_log/00000000000000000005.checkpoint.parquet"),
+                ObjectMeta {
+                    location: Path::from("_delta_log/00000000000000000005.checkpoint.parquet"),
+                    last_modified: Utc.timestamp_millis_opt(105).unwrap(),
+                    size: 0,
+                    e_tag: None,
+                    version: None,
+                },
+            );
+
+            let mock_store = Arc::new(MockObjectStoreWithMeta::with_meta_map(
+                base_store.clone(),
+                meta_map,
+            ));
+            let log_store =
+                logstore_with(mock_store as ObjectStoreRef, &url, StorageConfig::default())?;
+
+            // keep_version 4 is capped by min_retention_version 3 (oldest log with mtime >= cutoff 103).
+            // Safe checkpoint is v2, so commits before that checkpoint with mtime <= cutoff are removed.
+            let result = cleanup_expired_logs_for(4, &log_store, 103).await?;
+
+            // validate that files were deleted
+            assert_eq!(result, 2);
+
+            // validate expected files were deleted
+            for path in [
+                "_delta_log/00000000000000000000.json",
+                "_delta_log/00000000000000000001.json",
+            ] {
+                let res = base_store.head(&Path::from(path)).await;
+                assert!(res.is_err(), "{}", path);
+            }
+
+            // validate expected files are present
+            for path in [
+                "_delta_log/00000000000000000002.checkpoint.parquet",
+                "_delta_log/00000000000000000003.json",
+                "_delta_log/00000000000000000004.json",
+                "_delta_log/00000000000000000005.checkpoint.parquet",
+            ] {
+                let res = base_store.head(&Path::from(path)).await;
+                assert!(res.is_ok(), "{}", path);
+            }
+
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn test_cleanup_expired_logs_for_when_cutoff_does_not_override_keep_version()
+        -> DeltaResult<()> {
+            let _ = pretty_env_logger::try_init();
+
+            // setup
+            let url = Url::parse("memory:///").unwrap();
+
+            // Create some objects with dummy data
+            let base_store: ObjectStoreRef = Arc::new(InMemory::new());
+            base_store
+                .put(
+                    &Path::from("_delta_log/00000000000000000000.json"),
+                    vec![].into(),
+                )
+                .await?;
+            base_store
+                .put(
+                    &Path::from("_delta_log/00000000000000000001.json"),
+                    vec![].into(),
+                )
+                .await?;
+            base_store
+                .put(
+                    &Path::from("_delta_log/00000000000000000002.checkpoint.parquet"),
+                    vec![].into(),
+                )
+                .await?;
+            base_store
+                .put(
+                    &Path::from("_delta_log/00000000000000000003.json"),
+                    vec![].into(),
+                )
+                .await?;
+            base_store
+                .put(
+                    &Path::from("_delta_log/00000000000000000004.json"),
+                    vec![].into(),
+                )
+                .await?;
+            base_store
+                .put(
+                    &Path::from("_delta_log/00000000000000000005.checkpoint.parquet"),
+                    vec![].into(),
+                )
+                .await?;
+
+            // Create some object meta for dummy data
+            let mut meta_map = HashMap::new();
+            meta_map.insert(
+                Path::from("_delta_log/00000000000000000000.json"),
+                ObjectMeta {
+                    location: Path::from("_delta_log/00000000000000000000.json"),
+                    last_modified: Utc.timestamp_millis_opt(100).unwrap(),
+                    size: 0,
+                    e_tag: None,
+                    version: None,
+                },
+            );
+            meta_map.insert(
+                Path::from("_delta_log/00000000000000000001.json"),
+                ObjectMeta {
+                    location: Path::from("_delta_log/00000000000000000001.json"),
+                    last_modified: Utc.timestamp_millis_opt(101).unwrap(),
+                    size: 0,
+                    e_tag: None,
+                    version: None,
+                },
+            );
+            meta_map.insert(
+                Path::from("_delta_log/00000000000000000002.checkpoint.parquet"),
+                ObjectMeta {
+                    location: Path::from("_delta_log/00000000000000000002.checkpoint.parquet"),
+                    last_modified: Utc.timestamp_millis_opt(102).unwrap(),
+                    size: 0,
+                    e_tag: None,
+                    version: None,
+                },
+            );
+            meta_map.insert(
+                Path::from("_delta_log/00000000000000000003.json"),
+                ObjectMeta {
+                    location: Path::from("_delta_log/00000000000000000003.json"),
+                    last_modified: Utc.timestamp_millis_opt(103).unwrap(),
+                    size: 0,
+                    e_tag: None,
+                    version: None,
+                },
+            );
+            meta_map.insert(
+                Path::from("_delta_log/00000000000000000004.json"),
+                ObjectMeta {
+                    location: Path::from("_delta_log/00000000000000000004.json"),
+                    last_modified: Utc.timestamp_millis_opt(104).unwrap(),
+                    size: 0,
+                    e_tag: None,
+                    version: None,
+                },
+            );
+            meta_map.insert(
+                Path::from("_delta_log/00000000000000000005.checkpoint.parquet"),
+                ObjectMeta {
+                    location: Path::from("_delta_log/00000000000000000005.checkpoint.parquet"),
+                    last_modified: Utc.timestamp_millis_opt(105).unwrap(),
+                    size: 0,
+                    e_tag: None,
+                    version: None,
+                },
+            );
+
+            let mock_store = Arc::new(MockObjectStoreWithMeta::with_meta_map(
+                base_store.clone(),
+                meta_map,
+            ));
+            let log_store =
+                logstore_with(mock_store as ObjectStoreRef, &url, StorageConfig::default())?;
+
+            // No log has mtime >= cutoff 106, so keep_version stays 5. Safe checkpoint is v5;
+            // everything strictly before version 5 with mtime <= cutoff is eligible for deletion.
+            let result = cleanup_expired_logs_for(5, &log_store, 106).await?;
+
+            // validate that files were deleted
+            assert_eq!(result, 5);
+
+            // validate expected files were deleted
+            for path in [
+                "_delta_log/00000000000000000000.json",
+                "_delta_log/00000000000000000001.json",
+                "_delta_log/00000000000000000002.checkpoint.parquet",
+                "_delta_log/00000000000000000003.json",
+                "_delta_log/00000000000000000004.json",
+            ] {
+                let res = base_store.head(&Path::from(path)).await;
+                assert!(res.is_err(), "{}", path);
+            }
+
+            // validate expected files are present
+            for path in ["_delta_log/00000000000000000005.checkpoint.parquet"] {
+                let res = base_store.head(&Path::from(path)).await;
+                assert!(res.is_ok(), "{}", path);
+            }
+
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod table_rule_tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::test_utils::catalog_managed::{metadata_action, open, write_commits};
+
+    fn commit_info() -> serde_json::Value {
+        json!({"commitInfo": {"timestamp": 0, "operation": "WRITE"}})
+    }
+
+    fn write_table(dir: &std::path::Path) {
+        let protocol = json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}});
+        write_commits(
+            dir,
+            &[
+                vec![commit_info(), protocol, metadata_action(json!({}))],
+                vec![commit_info()],
+            ],
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_cleanup_is_refused_on_catalog_managed_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        write_table(dir.path());
+        let (table, _) = open(dir.path(), true).await;
+        let err = cleanup_metadata(&table).await.unwrap_err();
+        assert!(err.to_string().contains("catalog-managed"), "{err}");
+        assert!(
+            dir.path()
+                .join("_delta_log/00000000000000000000.json")
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn checkpoint_publishes_through_the_requested_version_first() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        write_table(dir.path());
+        let (table, store) = open(dir.path(), true).await;
+        let store = store.unwrap();
+        assert_eq!(store.published_up_to.load(Ordering::SeqCst), -1);
+
+        create_checkpoint(&table).await.unwrap();
+        assert_eq!(store.published_up_to.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(feature = "datafusion")]
+    #[tokio::test]
+    async fn vacuum_and_optimize_are_refused_on_catalog_managed_tables() {
+        use crate::operations::vacuum::VacuumMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        write_table(dir.path());
+        std::fs::write(dir.path().join("stray.parquet"), b"x").unwrap();
+        let (table, _) = open(dir.path(), true).await;
+
+        let (_, metrics) = table
+            .clone()
+            .vacuum()
+            .with_mode(VacuumMode::Full)
+            .with_retention_period(chrono::Duration::zero())
+            .with_enforce_retention_duration(false)
+            .with_dry_run(true)
+            .await
+            .unwrap();
+        assert_eq!(metrics.files_deleted.len(), 1);
+
+        let err = table
+            .clone()
+            .vacuum()
+            .with_mode(VacuumMode::Full)
+            .with_retention_period(chrono::Duration::zero())
+            .with_enforce_retention_duration(false)
+            .with_dry_run(false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("VACUUM"), "{err}");
+        assert!(dir.path().join("stray.parquet").exists());
+
+        let err = table.optimize().await.unwrap_err();
+        assert!(err.to_string().contains("OPTIMIZE"), "{err}");
     }
 }

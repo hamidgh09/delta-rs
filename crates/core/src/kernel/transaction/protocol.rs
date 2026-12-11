@@ -4,8 +4,11 @@ use std::sync::LazyLock;
 use delta_kernel::table_features::TableFeature;
 
 use super::{TableReference, TransactionError};
+#[cfg(feature = "nanosecond-timestamps")]
+use crate::kernel::contains_timestamp_nanos;
 use crate::kernel::{
     Action, EagerSnapshot, Protocol, ProtocolExt as _, Schema, contains_timestampntz,
+    contains_variant,
 };
 use crate::protocol::DeltaOperation;
 use crate::table::config::TablePropertiesExt as _;
@@ -95,14 +98,12 @@ impl ProtocolChecker {
         Ok(())
     }
 
-    /// Check can write_timestamp_ntz
-    pub fn check_can_write_timestamp_ntz(
+    fn check_can_write_feature(
         &self,
         snapshot: &EagerSnapshot,
-        schema: &Schema,
+        contains_feature: bool,
+        feature: TableFeature,
     ) -> Result<(), TransactionError> {
-        trace!("checking to see if {snapshot:?} can write timestampntz");
-        let contains_timestampntz = contains_timestampntz(schema.fields());
         let required_features: Option<&[TableFeature]> =
             match snapshot.protocol().min_writer_version() {
                 0..=6 => None,
@@ -110,18 +111,87 @@ impl ProtocolChecker {
             };
 
         if let Some(table_features) = required_features {
-            if !table_features.contains(&TableFeature::TimestampWithoutTimezone)
-                && contains_timestampntz
-            {
+            if !table_features.contains(&feature) && contains_feature {
+                return Err(TransactionError::TableFeaturesRequired(feature));
+            }
+        } else if contains_feature {
+            return Err(TransactionError::TableFeaturesRequired(feature));
+        }
+        Ok(())
+    }
+
+    /// Check can write_timestamp_ntz
+    pub fn check_can_write_timestamp_ntz(
+        &self,
+        snapshot: &EagerSnapshot,
+        schema: &Schema,
+    ) -> Result<(), TransactionError> {
+        trace!(
+            "checking if snapshot v{} can write timestampntz",
+            snapshot.version()
+        );
+        self.check_can_write_feature(
+            snapshot,
+            contains_timestampntz(schema.fields()),
+            TableFeature::TimestampWithoutTimezone,
+        )
+    }
+
+    #[cfg(feature = "nanosecond-timestamps")]
+    /// Check can write_timestamp_nanos.
+    /// Requires both timestampNanos and timestampNtz features.
+    pub fn check_can_write_timestamp_nanos(
+        &self,
+        snapshot: &EagerSnapshot,
+        schema: &Schema,
+    ) -> Result<(), TransactionError> {
+        trace!(
+            "checking if snapshot v{} can write timestampnanos",
+            snapshot.version()
+        );
+        let contains_nanos = contains_timestamp_nanos(schema.fields());
+        self.check_can_write_feature(snapshot, contains_nanos, TableFeature::TimestampNanos)?;
+        self.check_can_write_feature(
+            snapshot,
+            contains_nanos,
+            TableFeature::TimestampWithoutTimezone,
+        )
+    }
+
+    /// Check can write variant
+    pub fn check_can_write_variant(
+        &self,
+        snapshot: &EagerSnapshot,
+        schema: &Schema,
+    ) -> Result<(), TransactionError> {
+        trace!(
+            "checking if snapshot v{} can write variant",
+            snapshot.version()
+        );
+        let contains_variant = contains_variant(schema.fields());
+        let required_features: Option<&[TableFeature]> =
+            match snapshot.protocol().min_writer_version() {
+                0..=6 => None,
+                _ => snapshot.protocol().writer_features(),
+            };
+
+        let has_variant_feature = |features: &[TableFeature]| {
+            features.contains(&TableFeature::VariantType)
+                || features.contains(&TableFeature::VariantTypePreview)
+        };
+
+        if let Some(table_features) = required_features {
+            if !has_variant_feature(table_features) && contains_variant {
                 return Err(TransactionError::TableFeaturesRequired(
-                    TableFeature::TimestampWithoutTimezone,
+                    TableFeature::VariantType,
                 ));
             }
-        } else if contains_timestampntz {
+        } else if contains_variant {
             return Err(TransactionError::TableFeaturesRequired(
-                TableFeature::TimestampWithoutTimezone,
+                TableFeature::VariantType,
             ));
         }
+
         Ok(())
     }
 
@@ -139,7 +209,9 @@ impl ProtocolChecker {
         let required_features: Option<HashSet<TableFeature>> = match protocol.min_reader_version() {
             0 | 1 => None,
             2 => Some(READER_V2.clone()),
-            3 => Some(READER_V3.clone()),
+            3 => protocol
+                .reader_features_set()
+                .or_else(|| Some(READER_V3.clone())),
             _ => protocol.reader_features_set(),
         };
         trace!("my reader features: {:?}", self.reader_features);
@@ -222,6 +294,29 @@ impl ProtocolChecker {
             }
         }
 
+        if actions
+            .iter()
+            .any(|action| matches!(action, Action::DomainMetadata(_)))
+        {
+            return Err(TransactionError::UnsupportedTableFeatures(vec![
+                TableFeature::DomainMetadata,
+            ]));
+        }
+
+        let enables_in_commit_timestamps = actions.iter().any(|action| {
+            matches!(action, Action::Metadata(metadata) if metadata
+                .configuration()
+                .get("delta.enableInCommitTimestamps")
+                .is_some_and(|value| value.eq_ignore_ascii_case("true")))
+        });
+        if enables_in_commit_timestamps
+            && snapshot.config().enable_in_commit_timestamps != Some(true)
+        {
+            return Err(TransactionError::UnsupportedTableFeatures(vec![
+                TableFeature::InCommitTimestamp,
+            ]));
+        }
+
         Ok(())
     }
 }
@@ -237,21 +332,50 @@ pub static INSTANCE: LazyLock<ProtocolChecker> = LazyLock::new(|| {
     let mut reader_features = HashSet::new();
     reader_features.insert(TableFeature::TimestampWithoutTimezone);
     reader_features.insert(TableFeature::DeletionVectors);
-    // reader_features.insert(TableFeature::ColumnMapping);
+    reader_features.insert(TableFeature::VariantType);
+    reader_features.insert(TableFeature::VariantTypePreview);
+    reader_features.insert(TableFeature::V2Checkpoint);
+    reader_features.insert(TableFeature::CatalogManaged);
+    reader_features.insert(TableFeature::VacuumProtocolCheck);
+    #[cfg(feature = "nanosecond-timestamps")]
+    reader_features.insert(TableFeature::TimestampNanos);
+    #[cfg(feature = "datafusion")]
+    {
+        reader_features.insert(TableFeature::ColumnMapping);
+    }
 
     let mut writer_features = HashSet::new();
     writer_features.insert(TableFeature::AppendOnly);
     writer_features.insert(TableFeature::TimestampWithoutTimezone);
+    #[cfg(feature = "nanosecond-timestamps")]
+    writer_features.insert(TableFeature::TimestampNanos);
+    writer_features.insert(TableFeature::VariantType);
+    writer_features.insert(TableFeature::VariantTypePreview);
+    writer_features.insert(TableFeature::V2Checkpoint);
     #[cfg(feature = "datafusion")]
     {
         writer_features.insert(TableFeature::ChangeDataFeed);
         writer_features.insert(TableFeature::Invariants);
         writer_features.insert(TableFeature::CheckConstraints);
         writer_features.insert(TableFeature::GeneratedColumns);
+        writer_features.insert(TableFeature::ColumnMapping);
     }
     writer_features.insert(TableFeature::DeletionVectors);
-    // writer_features.insert(TableFeature::ColumnMapping);
+    writer_features.insert(TableFeature::CatalogManaged);
+    writer_features.insert(TableFeature::VacuumProtocolCheck);
+    // Appends neither emit nor drop domain-metadata actions, so writing to a table that carries
+    // them is compliant; the row-id high-water-mark upkeep that RowTracking would need is a
+    // separate (still unsupported) feature.
+    writer_features.insert(TableFeature::DomainMetadata);
+    // Populated on commit by `maybe_set_in_commit_timestamp`.
+    writer_features.insert(TableFeature::InCommitTimestamp);
     // writer_features.insert(TableFeature::IdentityColumns);
+    // `checkpointProtection` is a writer-only feature which constrains checkpoint
+    // creation and metadata cleanup, neither of which this crate performs when
+    // writing. delta-rs only ever appends data, so it can safely claim support
+    // (see https://github.com/delta-io/delta-rs/issues/4462). There is no named
+    // kernel variant yet, so use the Unknown representation.
+    writer_features.insert(TableFeature::Unknown("checkpointProtection".to_owned()));
 
     ProtocolChecker::new(reader_features, writer_features)
 });
@@ -263,7 +387,7 @@ mod tests {
     use super::*;
     use crate::TableProperty;
     use crate::kernel::DataType as DeltaDataType;
-    use crate::kernel::{Action, Add, Metadata, PrimitiveType, ProtocolInner, Remove};
+    use crate::kernel::{Action, Add, Metadata, PrimitiveType, ProtocolInner, Remove, StructField};
     use crate::protocol::SaveMode;
     use crate::table::state::DeltaTableState;
     use crate::test_utils::{ActionFactory, TestSchemas};
@@ -453,6 +577,31 @@ mod tests {
                 .can_commit(eager, &neutral_actions, &neutral_op)
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn test_can_commit_rejects_domain_metadata_actions() {
+        let snapshot = DeltaTableState::from_actions(vec![
+            Action::Protocol(ProtocolInner::new(1, 1).as_kernel()),
+            metadata_action(None).into(),
+        ])
+        .await
+        .unwrap();
+        let op = DeltaOperation::Update { predicate: None };
+        let actions = vec![Action::DomainMetadata(crate::kernel::DomainMetadata {
+            domain: "app.domain".to_string(),
+            configuration: "{}".to_string(),
+            removed: false,
+        })];
+
+        let err = INSTANCE
+            .can_commit(snapshot.snapshot(), &actions, &op)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            TransactionError::UnsupportedTableFeatures(features)
+                if features == vec![TableFeature::DomainMetadata]
+        ));
     }
 
     #[tokio::test]
@@ -699,5 +848,109 @@ mod tests {
             .snapshot()
             .expect("Failed to get snapshot from test table");
         assert!(checker_5.can_write_to(eager_5).is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_variant_reader_writer_features_are_supported() {
+        let checker = ProtocolChecker::new(
+            HashSet::from_iter([TableFeature::VariantType, TableFeature::VariantTypePreview]),
+            HashSet::from_iter([TableFeature::VariantType, TableFeature::VariantTypePreview]),
+        );
+
+        for feature in [TableFeature::VariantType, TableFeature::VariantTypePreview] {
+            let actions = vec![
+                Action::Protocol(
+                    ProtocolInner::new(3, 7)
+                        .append_reader_features([feature.clone()])
+                        .append_writer_features([feature.clone()])
+                        .as_kernel(),
+                ),
+                metadata_action(None).into(),
+            ];
+            let snapshot = DeltaTableState::from_actions(actions).await.unwrap();
+            let eager = snapshot.snapshot();
+            assert!(checker.can_read_from(eager).is_ok());
+            assert!(checker.can_write_to(eager).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_minreader_v3_checks_explicit_reader_features() {
+        let checker = ProtocolChecker::new(
+            HashSet::from_iter([TableFeature::VariantType]),
+            HashSet::from_iter([TableFeature::VariantType]),
+        );
+
+        let actions = vec![
+            Action::Protocol(
+                ProtocolInner::new(3, 7)
+                    .append_reader_features([
+                        TableFeature::VariantType,
+                        TableFeature::VariantShreddingPreview,
+                    ])
+                    .append_writer_features([
+                        TableFeature::VariantType,
+                        TableFeature::VariantShreddingPreview,
+                    ])
+                    .as_kernel(),
+            ),
+            metadata_action(None).into(),
+        ];
+        let snapshot = DeltaTableState::from_actions(actions).await.unwrap();
+
+        let err = checker.can_read_from(snapshot.snapshot()).unwrap_err();
+        assert!(matches!(
+            err,
+            TransactionError::UnsupportedTableFeatures(features)
+                if features == vec![TableFeature::VariantShreddingPreview]
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_check_can_write_variant_requires_table_feature() {
+        let checker = ProtocolChecker::new(
+            HashSet::from_iter([TableFeature::VariantType]),
+            HashSet::from_iter([TableFeature::VariantType]),
+        );
+        let schema = Schema::try_new(vec![StructField::new(
+            "v",
+            DeltaDataType::unshredded_variant(),
+            true,
+        )])
+        .unwrap();
+
+        let missing_feature = DeltaTableState::from_actions(vec![
+            Action::Protocol(
+                ProtocolInner::new(3, 7)
+                    .append_reader_features([TableFeature::DeletionVectors])
+                    .append_writer_features([TableFeature::DeletionVectors])
+                    .as_kernel(),
+            ),
+            metadata_action(None).into(),
+        ])
+        .await
+        .unwrap();
+        assert!(
+            checker
+                .check_can_write_variant(missing_feature.snapshot(), &schema)
+                .is_err()
+        );
+
+        let preview_feature = DeltaTableState::from_actions(vec![
+            Action::Protocol(
+                ProtocolInner::new(3, 7)
+                    .append_reader_features([TableFeature::VariantTypePreview])
+                    .append_writer_features([TableFeature::VariantTypePreview])
+                    .as_kernel(),
+            ),
+            metadata_action(None).into(),
+        ])
+        .await
+        .unwrap();
+        assert!(
+            checker
+                .check_can_write_variant(preview_feature.snapshot(), &schema)
+                .is_ok()
+        );
     }
 }

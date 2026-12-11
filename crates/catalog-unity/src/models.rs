@@ -4,10 +4,11 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
+use std::fmt::{Display, Formatter};
 use std::sync::Once;
 
 /// Error response from unity API
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Clone)]
 pub struct ErrorResponse {
     /// The error code
     pub error_code: String,
@@ -37,7 +38,7 @@ impl fmt::Display for TokenErrorResponse {
     }
 }
 
-#[derive(Deserialize, Default, Debug)]
+#[derive(Deserialize, Default, Debug, Clone)]
 #[serde(default)]
 pub struct ErrorDetails {
     #[serde(rename = "@type")]
@@ -59,6 +60,7 @@ impl std::error::Error for ErrorResponse {}
 /// List catalogs response
 #[derive(Deserialize, Debug)]
 #[serde(untagged)]
+#[non_exhaustive]
 pub enum ListCatalogsResponse {
     /// Successful response
     Success {
@@ -73,6 +75,7 @@ pub enum ListCatalogsResponse {
 /// List schemas response
 #[derive(Deserialize, Debug)]
 #[serde(untagged)]
+#[non_exhaustive]
 pub enum ListSchemasResponse {
     /// Successful response
     Success {
@@ -84,8 +87,9 @@ pub enum ListSchemasResponse {
 }
 
 /// Get table response
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Clone)]
 #[serde(untagged)]
+#[non_exhaustive]
 pub enum GetTableResponse {
     /// Successful response
     Success(Table),
@@ -96,6 +100,7 @@ pub enum GetTableResponse {
 /// List schemas response
 #[derive(Deserialize, Debug)]
 #[serde(untagged)]
+#[non_exhaustive]
 pub enum GetSchemaResponse {
     /// Successful response
     Success(Box<Schema>),
@@ -106,6 +111,7 @@ pub enum GetSchemaResponse {
 /// List table summaries response
 #[derive(Deserialize, Debug)]
 #[serde(untagged)]
+#[non_exhaustive]
 pub enum ListTableSummariesResponse {
     /// Successful response
     Success {
@@ -121,6 +127,7 @@ pub enum ListTableSummariesResponse {
 
 #[derive(Deserialize, Debug)]
 #[serde(untagged)]
+#[non_exhaustive]
 pub enum TableTempCredentialsResponse {
     Success(TemporaryTableCredentials),
     Error(ErrorResponse),
@@ -130,6 +137,7 @@ pub enum TableTempCredentialsResponse {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[allow(missing_docs)]
 /// Whether the current securable is accessible from all workspaces or a specific set of workspaces.
+#[non_exhaustive]
 pub enum IsolationMode {
     #[default]
     Undefined,
@@ -141,12 +149,16 @@ pub enum IsolationMode {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[allow(missing_docs)]
 /// The type of the catalog.
+#[non_exhaustive]
 pub enum CatalogType {
     #[default]
     Undefined,
     ManagedCatalog,
     DeltasharingCatalog,
     SystemCatalog,
+    InternalCatalog,
+    ForeignCatalog,
+    ManagedOnlineCatalog,
 }
 
 /// A catalog within a metastore
@@ -189,6 +201,8 @@ pub struct ProvisioningInfo {
 }
 
 #[derive(Deserialize, Debug, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[non_exhaustive]
 pub enum ProvisioningState {
     #[default]
     Provisioning,
@@ -196,6 +210,7 @@ pub enum ProvisioningState {
     Failed,
     Deleting,
     Updating,
+    Degraded,
 }
 
 #[derive(Deserialize, Default, Debug)]
@@ -222,7 +237,8 @@ pub struct Schema {
     /// Full name of schema, in form of catalog_name.schema_name.
     pub full_name: String,
 
-    /// The type of the parent catalog.
+    /// The type of the parent catalog. Unity Catalog OSS does not return it.
+    #[serde(default)]
     pub catalog_type: String,
 
     /// Name of parent catalog.
@@ -256,7 +272,8 @@ pub struct Schema {
     #[serde(default)]
     pub updated_at: i64,
 
-    /// Unique identifier of parent metastore.
+    /// Unique identifier of parent metastore. Unity Catalog OSS does not return it.
+    #[serde(default)]
     pub metastore_id: String,
 }
 
@@ -265,9 +282,8 @@ pub struct Schema {
 #[allow(missing_docs)]
 /// Possible data source formats for unity tables
 #[derive(Clone, PartialEq)]
+#[non_exhaustive]
 pub enum DataSourceFormat {
-    #[default]
-    Undefined,
     Delta,
     Csv,
     Json,
@@ -291,21 +307,48 @@ pub enum DataSourceFormat {
     HiveSerde,
     HiveCustom,
     VectorIndexFormat,
+    /// Unspecified or any value this crate does not know yet
+    #[default]
+    #[serde(other)]
+    Undefined,
 }
 
-#[derive(Deserialize, Default, Debug)]
+#[derive(Deserialize, Default, Debug, PartialEq, Clone)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[allow(missing_docs)]
 /// Possible data source formats for unity tables
-#[derive(PartialEq, Clone)]
+#[non_exhaustive]
 pub enum TableType {
-    #[default]
-    Undefined,
     Managed,
     External,
     View,
     MaterializedView,
     StreamingTable,
+    Foreign,
+    ExternalShallowClone,
+    ManagedShallowClone,
+    MetricView,
+    /// Unspecified or any value this crate does not know yet
+    #[default]
+    #[serde(other)]
+    Undefined,
+}
+
+impl Display for TableType {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            TableType::Undefined => write!(f, "Undefined"),
+            TableType::Managed => write!(f, "Managed"),
+            TableType::External => write!(f, "External"),
+            TableType::View => write!(f, "View"),
+            TableType::MaterializedView => write!(f, "MaterializedView"),
+            TableType::StreamingTable => write!(f, "StreamingTable"),
+            TableType::Foreign => write!(f, "Foreign"),
+            TableType::ExternalShallowClone => write!(f, "ExternalShallowClone"),
+            TableType::ManagedShallowClone => write!(f, "ManagedShallowClone"),
+            TableType::MetricView => write!(f, "MetricView"),
+        }
+    }
 }
 
 #[derive(Deserialize, Debug)]
@@ -326,11 +369,11 @@ pub struct Table {
     /// Name of parent schema relative to its parent catalog.
     pub schema_name: String,
     pub table_type: TableType,
-    pub data_source_format: DataSourceFormat,
+    pub data_source_format: Option<DataSourceFormat>,
     /// The array of __ColumnInfo__ definitions of the table's columns.
     pub columns: Vec<ColumnInfo>,
     /// Storage root URL for table (for **MANAGED**, **EXTERNAL** tables)
-    pub storage_location: String,
+    pub storage_location: Option<String>,
     /// User-provided free-form text description.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
@@ -382,6 +425,7 @@ pub struct ColumnInfo {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[non_exhaustive]
 pub enum ColumnTypeName {
     Boolean,
     Byte,
@@ -404,6 +448,7 @@ pub enum ColumnTypeName {
     Null,
     UserDefinedType,
     TableType,
+    Variant,
 }
 
 #[derive(Deserialize, Default, Debug)]
@@ -418,8 +463,9 @@ pub struct TemporaryTableCredentials {
     pub azure_user_delegation_sas: Option<AzureUserDelegationSas>,
     pub gcp_oauth_token: Option<GcpOauthToken>,
     pub r2_temp_credentials: Option<R2TempCredentials>,
-    #[serde(with = "chrono::serde::ts_milliseconds")]
-    pub expiration_time: DateTime<Utc>,
+    /// `None` when the catalog does not vend an expiry (OSS UC returns `null`).
+    #[serde(default, with = "chrono::serde::ts_milliseconds_option")]
+    pub expiration_time: Option<DateTime<Utc>>,
     pub url: String,
 }
 
@@ -439,7 +485,6 @@ impl TemporaryTableCredentials {
 
     #[cfg(not(feature = "aws"))]
     pub fn get_aws_credentials(&self) -> Option<HashMap<String, String>> {
-        tracing::warn!("AWS Credentials found, but the feature is not enabled.");
         None
     }
 
@@ -451,7 +496,6 @@ impl TemporaryTableCredentials {
 
     #[cfg(not(feature = "azure"))]
     pub fn get_azure_credentials(&self) -> Option<HashMap<String, String>> {
-        tracing::warn!("Azure credentials found, but the feature is not enabled.");
         None
     }
 
@@ -463,7 +507,6 @@ impl TemporaryTableCredentials {
 
     #[cfg(not(feature = "gcp"))]
     pub fn get_gcp_credentials(&self) -> Option<HashMap<String, String>> {
-        tracing::warn!("GCP credentials found, but the feature is not enabled.");
         None
     }
 
@@ -475,15 +518,18 @@ impl TemporaryTableCredentials {
 
     #[cfg(not(feature = "r2"))]
     pub fn get_r2_credentials(&self) -> Option<HashMap<String, String>> {
-        tracing::warn!("r2 credentials found, but feature is not enabled.");
         None
     }
 
+    /// Returns the storage options that give access to the table location.
+    ///
+    /// A table on the local file system needs no credentials, so the options are empty.
     pub fn get_credentials(self) -> Option<HashMap<String, String>> {
         self.get_aws_credentials()
             .or(self.get_azure_credentials())
             .or(self.get_gcp_credentials())
             .or(self.get_r2_credentials())
+            .or_else(|| self.url.starts_with("file:").then(HashMap::new))
     }
 }
 
@@ -801,6 +847,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_variant_table_response() {
+        let body = GET_TABLE_RESPONSE.replace(r#""BOOLEAN""#, r#""VARIANT""#);
+        let response: GetTableResponse = serde_json::from_str(&body).unwrap();
+        let GetTableResponse::Success(table) = response else {
+            panic!("expected a successful table response");
+        };
+        assert_eq!(
+            serde_json::to_value(table.columns[0].type_name).unwrap(),
+            serde_json::json!("VARIANT")
+        );
+    }
+
+    #[test]
     fn test_response_errors() {
         let list_schemas: Result<ListSchemasResponse, _> = serde_json::from_str(ERROR_RESPONSE);
         assert!(list_schemas.is_ok());
@@ -811,7 +870,89 @@ pub(crate) mod tests {
 
         let get_table: Result<GetTableResponse, _> = serde_json::from_str(ERROR_RESPONSE);
         assert!(get_table.is_ok());
-        dbg!(&get_table);
         assert!(matches!(get_table.unwrap(), GetTableResponse::Error(_)))
+    }
+
+    #[test]
+    fn test_temp_credentials_without_expiration_time() {
+        // OSS Unity Catalog returns empty credential for file:// tables (#3966)
+        for body in [
+            r#"{"expiration_time":null, "url":"file:///tmp/t"}"#,
+            r#"{"url":"file:///tmp/t"}"#,
+        ] {
+            let resp: TableTempCredentialsResponse = serde_json::from_str(body).unwrap();
+            let TableTempCredentialsResponse::Success(creds) = resp else {
+                panic!("expected Success, got {resp:?}");
+            };
+            assert!(creds.expiration_time.is_none());
+        }
+
+        let resp: TableTempCredentialsResponse =
+            serde_json::from_str(r#"{"expiration_time":1765000000000, "url":"file:///tmp/t"}"#)
+                .unwrap();
+        assert!(matches!(
+            resp,
+            TableTempCredentialsResponse::Success(TemporaryTableCredentials {
+                expiration_time: Some(_),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn test_local_table_needs_no_credentials() {
+        let credentials = |body: &str| {
+            let TableTempCredentialsResponse::Success(creds) = serde_json::from_str(body).unwrap()
+            else {
+                panic!("expected Success");
+            };
+            creds.get_credentials()
+        };
+
+        assert_eq!(
+            credentials(r#"{"url":"file:///tmp/t"}"#),
+            Some(HashMap::new())
+        );
+        assert_eq!(credentials(r#"{"url":"s3://bucket/t"}"#), None);
+    }
+
+    #[test]
+    fn test_schema_response_of_unity_catalog_oss() {
+        // Unity Catalog OSS returns no `catalog_type` and no `metastore_id`.
+        let body = r#"{
+            "name": "default",
+            "catalog_name": "unity",
+            "properties": {},
+            "full_name": "unity.default",
+            "created_at": 1795275730773,
+            "updated_at": 1795275730773,
+            "schema_id": "565a2cae-aa4e-402d-92d5-19a4a398d9f1"
+        }"#;
+        let GetSchemaResponse::Success(schema) = serde_json::from_str(body).unwrap() else {
+            panic!("expected Success");
+        };
+        assert_eq!(schema.full_name, "unity.default");
+
+        let list: ListSchemasResponse =
+            serde_json::from_str(&format!(r#"{{"schemas": [{body}]}}"#)).unwrap();
+        assert!(matches!(list, ListSchemasResponse::Success { schemas } if schemas.len() == 1));
+    }
+
+    #[test]
+    fn test_unknown_enum_values_fall_back_to_undefined() {
+        let resp: ListTableSummariesResponse = serde_json::from_str(
+            r#"{"tables": [{"full_name": "c.s.t", "table_type": "SOMETHING_NEW"}]}"#,
+        )
+        .unwrap();
+        let ListTableSummariesResponse::Success { tables, .. } = resp else {
+            panic!("expected Success, got {resp:?}");
+        };
+        assert_eq!(tables[0].table_type, TableType::Undefined);
+
+        let body = GET_TABLE_RESPONSE.replace(r#""DELTA""#, r#""SOMETHING_NEW""#);
+        let GetTableResponse::Success(t) = serde_json::from_str(&body).unwrap() else {
+            panic!("expected Success");
+        };
+        assert_eq!(t.data_source_format, Some(DataSourceFormat::Undefined));
     }
 }

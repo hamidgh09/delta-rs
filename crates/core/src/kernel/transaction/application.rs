@@ -8,7 +8,7 @@ mod tests {
         writer::test_utils::get_record_batch,
     };
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_app_txn_workload() {
         // Test that the transaction ids can be read from different scenarios
         // 1. Write new table to storage
@@ -122,7 +122,7 @@ mod tests {
         assert_eq!(txn_version, Some(3));
 
         // Create a checkpoint and then load
-        checkpoints::create_checkpoint(&table, None).await.unwrap();
+        checkpoints::create_checkpoint(&table).await.unwrap();
         let table3 =
             DeltaTableBuilder::from_url(ensure_table_uri(tmp_path.to_str().unwrap()).unwrap())
                 .unwrap()
