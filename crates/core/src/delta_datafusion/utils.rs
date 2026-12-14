@@ -2,20 +2,19 @@ use std::sync::Arc;
 
 use datafusion::common::DFSchemaRef;
 use datafusion::common::tree_node::{Transformed, TreeNode as _};
-use datafusion::error::{DataFusionError, Result};
+use datafusion::error::Result;
+use datafusion::logical_expr::expr::InList;
 use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::{BinaryExpr, Expr, ExprSchemable as _};
 use datafusion::logical_expr_common::operator::Operator;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
-use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanVisitor};
 use datafusion::{catalog::Session, common::DFSchema};
 
-use crate::delta_datafusion::DeltaScanExec;
-use crate::delta_datafusion::table_provider::next::KernelScanPlan;
 use crate::{DeltaResult, delta_datafusion::expr::parse_predicate_expression};
 
 /// Used to represent user input of either a Datafusion expression or string expression
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum Expression {
     /// Datafusion Expression
     DataFusion(Expr),
@@ -31,9 +30,22 @@ impl Expression {
         };
         // Coerce literal types to match schema column types for parsed string predicates
         let expr = coerce_predicate_literals(expr, schema.as_ref())?;
-        let context = SimplifyContext::new(session.execution_props()).with_schema(schema);
+        let execution_props = session.execution_props();
+        let context = SimplifyContext::builder()
+            .with_schema(schema.clone())
+            .with_query_execution_start_time(execution_props.query_execution_start_time)
+            .with_config_options(
+                execution_props
+                    .config_options()
+                    .cloned()
+                    .unwrap_or_else(|| session.config().options().clone()),
+            )
+            .build();
         let simplifier = ExprSimplifier::new(context);
-        simplifier.simplify(expr)
+        let expr = simplifier.simplify(expr)?;
+        // Simplification folds constant expressions such as `CAST('...' AS TIMESTAMP)` into
+        // literals, so the literals that need coercing only show up after it has run.
+        coerce_predicate_literals(expr, schema.as_ref())
     }
 }
 
@@ -73,38 +85,14 @@ pub(crate) fn maybe_into_expr(
     })
 }
 
-/// Extracts fields from the parquet scan
-#[derive(Default)]
-pub(crate) struct DeltaScanVisitor {
-    pub(crate) delta_plan: Option<KernelScanPlan>,
-}
-
-impl DeltaScanVisitor {
-    fn pre_visit_delta_scan(&mut self, delta_scan_exec: &DeltaScanExec) -> Result<bool> {
-        self.delta_plan = Some(delta_scan_exec.delta_plan().clone());
-        Ok(true)
-    }
-}
-
-impl ExecutionPlanVisitor for DeltaScanVisitor {
-    type Error = DataFusionError;
-
-    fn pre_visit(&mut self, plan: &dyn ExecutionPlan) -> Result<bool, Self::Error> {
-        if let Some(delta_scan_exec) = plan.as_any().downcast_ref::<DeltaScanExec>() {
-            return self.pre_visit_delta_scan(delta_scan_exec);
-        };
-
-        Ok(true)
-    }
-}
-
 /// Coerce literal types in predicates to match the column types from the schema.
 ///
-/// This function walks the expression tree and for binary comparison expressions
-/// (e.g., `column = 3`), it ensures that literal values are cast to match the
-/// actual column type from the schema. This is necessary because SQL parsers
-/// typically infer literal types independently (e.g., `3` becomes `Int64`),
-/// which may not match the schema's column type (e.g., `Int32`).
+/// This function walks the expression tree and for comparison expressions
+/// (e.g., `column = 3` or `column BETWEEN 1 AND 3`), it ensures that literal
+/// values are cast to match the actual column type from the schema. This is
+/// necessary because SQL parsers and dynamically constructed expressions often
+/// infer literal types independently (e.g., `3` becomes `Int64`), which may not
+/// match the schema's column type (e.g., `Int32`).
 ///
 /// # Arguments
 /// * `expr` - The expression to transform
@@ -157,6 +145,65 @@ pub(crate) fn coerce_predicate_literals(expr: Expr, schema: &DFSchema) -> Result
                 };
 
                 Ok(Transformed::yes(new_binary))
+            }
+            Expr::Between(between) => {
+                let expr_type = between.expr.get_type(schema)?;
+                let mut changed = false;
+
+                let low = match between.low.as_ref() {
+                    Expr::Literal(value, _) if value.data_type() != expr_type => {
+                        changed = true;
+                        Box::new(Expr::Literal(value.cast_to(&expr_type)?, None))
+                    }
+                    _ => between.low.clone(),
+                };
+
+                let high = match between.high.as_ref() {
+                    Expr::Literal(value, _) if value.data_type() != expr_type => {
+                        changed = true;
+                        Box::new(Expr::Literal(value.cast_to(&expr_type)?, None))
+                    }
+                    _ => between.high.clone(),
+                };
+
+                if !changed {
+                    return Ok(Transformed::no(e));
+                }
+
+                Ok(Transformed::yes(Expr::Between(
+                    datafusion::logical_expr::Between {
+                        expr: between.expr.clone(),
+                        negated: between.negated,
+                        low,
+                        high,
+                    },
+                )))
+            }
+            Expr::InList(in_list) => {
+                let expr_type = in_list.expr.get_type(schema)?;
+                let mut changed = false;
+
+                let list = in_list
+                    .list
+                    .iter()
+                    .map(|item| match item {
+                        Expr::Literal(value, _) if value.data_type() != expr_type => {
+                            changed = true;
+                            Ok(Expr::Literal(value.cast_to(&expr_type)?, None))
+                        }
+                        _ => Ok(item.clone()),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+
+                if !changed {
+                    return Ok(Transformed::no(e));
+                }
+
+                Ok(Transformed::yes(Expr::InList(InList {
+                    expr: in_list.expr.clone(),
+                    list,
+                    negated: in_list.negated,
+                })))
             }
             _ => Ok(Transformed::no(e)),
         }
@@ -260,6 +307,43 @@ mod tests {
                 }
                 _ => panic!("Expected BinaryExpr"),
             }
+        }
+    }
+
+    #[test]
+    fn test_coerce_between_decimal_literals() {
+        use arrow_schema::{Field, Schema};
+
+        let schema = Schema::new(vec![Field::new(
+            "decimal_col",
+            ArrowDataType::Decimal128(6, 1),
+            true,
+        )])
+        .to_dfschema()
+        .unwrap();
+
+        let expr = col("decimal_col").between(
+            lit(ScalarValue::Decimal128(Some(1505), 4, 1)),
+            lit(ScalarValue::Decimal128(Some(1505), 4, 1)),
+        );
+        let result = coerce_predicate_literals(expr, &schema).unwrap();
+
+        match result {
+            Expr::Between(between) => {
+                match between.low.as_ref() {
+                    Expr::Literal(val, _) => {
+                        assert_eq!(val, &ScalarValue::Decimal128(Some(1505), 6, 1));
+                    }
+                    _ => panic!("Expected Literal in BETWEEN low bound"),
+                }
+                match between.high.as_ref() {
+                    Expr::Literal(val, _) => {
+                        assert_eq!(val, &ScalarValue::Decimal128(Some(1505), 6, 1));
+                    }
+                    _ => panic!("Expected Literal in BETWEEN high bound"),
+                }
+            }
+            _ => panic!("Expected Between expression, got {:?}", result),
         }
     }
 

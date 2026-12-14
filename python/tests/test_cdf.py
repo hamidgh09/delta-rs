@@ -477,6 +477,26 @@ def test_read_cdf_partitioned_projection():
     assert columns == dt.load_cdf(0, 3, columns=columns).schema.names
 
 
+def test_read_cdf_deletion_vectors_on_multi_row_group_file():
+    dt = DeltaTable("../crates/test/tests/data/cdf-table-dv-multi-row-group/")
+    columns = ["id", "_change_type", "_commit_version"]
+    data = dt.load_cdf(2, 3, columns=columns).read_all()
+
+    rows = zip(
+        data["id"].to_pylist(),
+        data["_change_type"].to_pylist(),
+        data["_commit_version"].to_pylist(),
+    )
+    assert sorted(rows) == [
+        (5, "delete", 2),
+        (99, "delete", 3),
+        (100, "delete", 3),
+        (150, "delete", 2),
+        (200, "delete", 3),
+        (299, "delete", 2),
+    ]
+
+
 @pytest.mark.pyarrow
 def test_delete_unpartitioned_cdf(tmp_path, sample_data_pyarrow: "pa.Table"):
     import pyarrow as pa
@@ -503,10 +523,12 @@ def test_delete_unpartitioned_cdf(tmp_path, sample_data_pyarrow: "pa.Table"):
             column=[["delete"] * 2],
         )
     )
-    cdc_data = pq.read_table(cdc_path)
+    # Ensure the CDC data is read using the expected schema
+    # (eg. standard binary/string types rather than binary/string_view).
+    cdc_data = pq.read_table(cdc_path, schema=expected_data.schema)
 
     assert os.path.exists(cdc_path), "_change_data doesn't exist"
-    assert cdc_data.to_pydict() == expected_data.to_pydict()
+    assert cdc_data == expected_data
 
 
 @pytest.mark.pyarrow
@@ -825,7 +847,7 @@ def test_read_cdf_last_version(tmp_path):
             ),
             "_commit_version": Array(
                 [0, 0, 0],
-                type=Field("_commit_version", DataType.int64(), nullable=True),
+                type=Field("_commit_version", DataType.uint64(), nullable=True),
             ),
         }
     )
@@ -848,3 +870,10 @@ def test_read_cdf_last_version(tmp_path):
     )
 
     assert expected == data
+
+
+def test_read_cdf_write_stream(tmp_path):
+    dt = DeltaTable("../crates/test/tests/data/cdf-table/")
+    data = dt.load_cdf(0, 3, predicate="birthday = '2023-12-25'")
+
+    write_deltalake(tmp_path, data)
