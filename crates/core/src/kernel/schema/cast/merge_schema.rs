@@ -9,6 +9,7 @@ use arrow_schema::{
 };
 use delta_kernel::schema::ColumnMetadataKey;
 
+use crate::kernel::schema::cast::can_cast_safely;
 use crate::kernel::{ArrayType, DataType as DeltaDataType, MapType, StructField, StructType};
 
 fn try_merge_metadata<T: std::cmp::PartialEq + Clone>(
@@ -146,7 +147,7 @@ pub(crate) fn merge_arrow_field(
             Ok(ArrowField::new(
                 right.name(),
                 Dictionary(key_type.clone(), Box::new(batch_type.clone())),
-                left.is_nullable() || right.is_nullable(),
+                left.is_nullable(),
             ))
         }
         (Dictionary(key_type, value_type), _)
@@ -161,12 +162,12 @@ pub(crate) fn merge_arrow_field(
             Ok(ArrowField::new(
                 right.name(),
                 Dictionary(key_type.clone(), Box::new(batch_type.clone())),
-                left.is_nullable() || right.is_nullable(),
+                left.is_nullable(),
             ))
         }
-        (Dictionary(_, value_type), _) if value_type.equals_datatype(batch_type) => Ok(left
-            .clone()
-            .with_nullable(left.is_nullable() || right.is_nullable())),
+        (Dictionary(_, value_type), _) if value_type.equals_datatype(batch_type) => {
+            Ok(left.clone().with_nullable(left.is_nullable()))
+        }
 
         (_, Dictionary(_, value_type))
             if matches!(
@@ -177,9 +178,7 @@ pub(crate) fn merge_arrow_field(
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
             ) =>
         {
-            Ok(right
-                .clone()
-                .with_nullable(left.is_nullable() || right.is_nullable()))
+            Ok(right.clone().with_nullable(left.is_nullable()))
         }
         (_, Dictionary(_, value_type))
             if matches!(
@@ -190,13 +189,11 @@ pub(crate) fn merge_arrow_field(
                 DataType::Binary | DataType::LargeBinary | DataType::BinaryView
             ) =>
         {
-            Ok(right
-                .clone()
-                .with_nullable(left.is_nullable() || right.is_nullable()))
+            Ok(right.clone().with_nullable(left.is_nullable()))
         }
-        (_, Dictionary(_, value_type)) if value_type.equals_datatype(table_type) => Ok(right
-            .clone()
-            .with_nullable(left.is_nullable() || right.is_nullable())),
+        (_, Dictionary(_, value_type)) if value_type.equals_datatype(table_type) => {
+            Ok(right.clone().with_nullable(left.is_nullable()))
+        }
         // With Utf8/binary we always take  the right type since that is coming from the incoming data
         // by doing that we allow passthrough of any string flavor
         (
@@ -209,7 +206,7 @@ pub(crate) fn merge_arrow_field(
         ) => Ok(ArrowField::new(
             left.name(),
             batch_type.clone(),
-            right.is_nullable() || left.is_nullable(),
+            left.is_nullable(),
         )),
         (
             DataType::List(left_child_fields) | DataType::LargeList(left_child_fields),
@@ -220,7 +217,7 @@ pub(crate) fn merge_arrow_field(
             Ok(ArrowField::new(
                 left.name(),
                 DataType::LargeList(merged.into()),
-                right.is_nullable() || left.is_nullable(),
+                left.is_nullable(),
             ))
         }
         (
@@ -232,7 +229,7 @@ pub(crate) fn merge_arrow_field(
             Ok(ArrowField::new(
                 left.name(),
                 DataType::List(merged.into()),
-                right.is_nullable() || left.is_nullable(),
+                left.is_nullable(),
             ))
         }
         (DataType::Struct(left_child_fields), DataType::Struct(right_child_fields)) => {
@@ -241,7 +238,7 @@ pub(crate) fn merge_arrow_field(
             Ok(ArrowField::new(
                 left.name(),
                 DataType::Struct(merged.into()),
-                right.is_nullable() || left.is_nullable(),
+                left.is_nullable(),
             ))
         }
         (DataType::Map(left_field, left_sorted), DataType::Map(right_field, right_sorted))
@@ -251,7 +248,7 @@ pub(crate) fn merge_arrow_field(
             Ok(ArrowField::new(
                 left.name(),
                 DataType::Map(merged.into(), *right_sorted),
-                right.is_nullable() || left.is_nullable(),
+                left.is_nullable(),
             ))
         }
         _ => {
@@ -278,7 +275,19 @@ pub(crate) fn merge_arrow_field(
                             new_field.data_type()
                         )));
                     };
-                    // If it's not Decimal datatype, the new_field remains the left table field.
+                    // If the incoming batch type cannot be safely cast into the table type,
+                    // keeping the table type would silently truncate data (e.g. Float64 -> Int64).
+                    // Reject such merges.
+                    if !can_cast_safely(right.data_type(), new_field.data_type()) {
+                        return Err(ArrowError::SchemaError(format!(
+                            "Cannot merge field {} from {} to {}",
+                            right.name(),
+                            right.data_type(),
+                            new_field.data_type()
+                        )));
+                    }
+                    // If it's not Decimal datatype and the cast is safe, the new_field remains
+                    // the left table field.
                 }
             };
             Ok(new_field)
@@ -329,12 +338,21 @@ fn merge_arrow_vec_fields(
                         Err(e)
                     }
                     Ok(mut f) => {
-                        // UNDO the implicit schema merging of batch fields into table fields that is done by
-                        // field.try_merge
-                        f.set_metadata(right_field.metadata().clone());
+                        // Preserve existing (table) column metadata (e.g. generated column
+                        // expressions) as the base, then merge in compatible metadata from the
+                        // batch. This prevents batch-side schemas (which often lack table-defined
+                        // metadata) from overwriting table metadata that `Field::try_merge` may
+                        // have merged in.
+                        f.set_metadata(field.metadata().clone());
 
                         let mut field_metadata = f.metadata().clone();
-                        try_merge_metadata(&mut field_metadata, right_field.metadata())?;
+                        // Column generation expressions are table-defined metadata and should not
+                        // be inferred or overridden by incoming batch schemas. Ignore them when
+                        // merging Arrow field metadata to avoid spurious schema errors when the
+                        // input includes conflicting `delta.generationExpression` metadata.
+                        let mut right_metadata = right_field.metadata().clone();
+                        right_metadata.remove(ColumnMetadataKey::GenerationExpression.as_ref());
+                        try_merge_metadata(&mut field_metadata, &right_metadata)?;
                         f.set_metadata(field_metadata);
                         Ok(f)
                     }
@@ -353,7 +371,12 @@ fn merge_arrow_vec_fields(
                             .metadata()
                             .contains_key(ColumnMetadataKey::GenerationExpression.as_ref())
                         {
-                            fields.push(field.as_ref().clone());
+                            // A column that is new to the table has no values in
+                            // existing rows, so it must be nullable even when the
+                            // incoming batch declares it non-nullable. This mirrors
+                            // Delta Spark, which calls `schema.asNullable` before
+                            // merging schemas on write.
+                            fields.push(field.as_ref().clone().with_nullable(true));
                         } else {
                             errors.push("Schema evolved fields cannot have generated expressions. Recreate the table to achieve this.".to_string());
                             return Err(ArrowError::SchemaError(errors.join("\n")));
@@ -367,5 +390,230 @@ fn merge_arrow_vec_fields(
             errors.push(e.to_string());
             Err(ArrowError::SchemaError(errors.join("\n")))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow::datatypes::DataType::Dictionary;
+    use arrow_schema::DataType;
+    use arrow_schema::Field as ArrowField;
+    use std::sync::Arc;
+
+    use crate::merge_arrow_field;
+
+    #[test]
+    fn merge_arrow_field_dict_utf8() {
+        let left = ArrowField::new(
+            "left",
+            Dictionary(Box::new(DataType::Utf8), Box::new(DataType::Utf8)),
+            false,
+        );
+        let right = ArrowField::new("right", DataType::Utf8, true);
+        let merge_result = merge_arrow_field(&left, &right, true).unwrap();
+        let expected = ArrowField::new(
+            "right",
+            Dictionary(Box::new(DataType::Utf8), Box::new(DataType::Utf8)),
+            false,
+        );
+        assert_eq!(merge_result, expected);
+    }
+
+    #[test]
+    fn merge_arrow_field_dict_binary() {
+        let left = ArrowField::new(
+            "left",
+            Dictionary(Box::new(DataType::Utf8), Box::new(DataType::Binary)),
+            true,
+        );
+        let right = ArrowField::new("right", DataType::Utf8, true);
+        let merge_result = merge_arrow_field(&left, &right, true).unwrap();
+        let expected = ArrowField::new(
+            "left",
+            Dictionary(Box::new(DataType::Utf8), Box::new(DataType::Binary)),
+            true,
+        );
+        assert_eq!(merge_result, expected);
+    }
+
+    #[test]
+    fn merge_arrow_field_dict_int8() {
+        let left = ArrowField::new(
+            "left",
+            Dictionary(Box::new(DataType::Utf8), Box::new(DataType::Int8)),
+            false,
+        );
+        let right = ArrowField::new("right", DataType::Int8, true);
+        let merge_result = merge_arrow_field(&left, &right, true).unwrap();
+        let expected = ArrowField::new(
+            "left",
+            Dictionary(Box::new(DataType::Utf8), Box::new(DataType::Int8)),
+            false,
+        );
+        assert_eq!(merge_result, expected);
+    }
+
+    #[test]
+    fn merge_arrow_field_dict_float16() {
+        let right = ArrowField::new(
+            "right",
+            Dictionary(Box::new(DataType::Utf8), Box::new(DataType::Float16)),
+            true,
+        );
+        let left = ArrowField::new("left", DataType::Float16, false);
+        let merge_result = merge_arrow_field(&left, &right, true).unwrap();
+        let expected = ArrowField::new(
+            "right",
+            Dictionary(Box::new(DataType::Utf8), Box::new(DataType::Float16)),
+            false,
+        );
+        assert_eq!(merge_result, expected);
+    }
+
+    #[test]
+    fn merge_arrow_field_list() {
+        let right = ArrowField::new(
+            "right",
+            DataType::List(Arc::new(ArrowField::new("item", DataType::Utf8, true))),
+            true,
+        );
+        let left = ArrowField::new(
+            "left",
+            DataType::List(Arc::new(ArrowField::new("item", DataType::Utf8, true))),
+            false,
+        );
+        let merge_result = merge_arrow_field(&left, &right, true).unwrap();
+        let expected = ArrowField::new(
+            "left",
+            DataType::List(Arc::new(ArrowField::new("item", DataType::Utf8, true))),
+            false,
+        );
+        assert_eq!(merge_result, expected);
+    }
+
+    #[test]
+    fn merge_arrow_field_map() {
+        let right = ArrowField::new(
+            "right",
+            DataType::Map(
+                Arc::new(ArrowField::new(
+                    "entries",
+                    DataType::Struct(
+                        vec![
+                            ArrowField::new("key", DataType::Utf8, false),
+                            ArrowField::new("value", DataType::Utf8, true),
+                        ]
+                        .into(),
+                    ),
+                    false,
+                )),
+                false,
+            ),
+            true,
+        );
+        let left = ArrowField::new(
+            "left",
+            DataType::Map(
+                Arc::new(ArrowField::new(
+                    "entries",
+                    DataType::Struct(
+                        vec![
+                            ArrowField::new("key", DataType::Utf8, false),
+                            ArrowField::new("value", DataType::Utf8, true),
+                        ]
+                        .into(),
+                    ),
+                    false,
+                )),
+                false,
+            ),
+            false,
+        );
+        let merge_result = merge_arrow_field(&left, &right, true).unwrap();
+        let expected = ArrowField::new(
+            "left",
+            DataType::Map(
+                Arc::new(ArrowField::new(
+                    "entries",
+                    DataType::Struct(
+                        vec![
+                            ArrowField::new("key", DataType::Utf8, false),
+                            ArrowField::new("value", DataType::Utf8, true),
+                        ]
+                        .into(),
+                    ),
+                    false,
+                )),
+                false,
+            ),
+            false,
+        );
+        assert_eq!(merge_result, expected);
+    }
+
+    #[test]
+    fn merge_arrow_schema_new_top_level_field_is_nullable() {
+        use super::merge_arrow_schema;
+        use arrow_schema::{Schema as ArrowSchema, SchemaRef as ArrowSchemaRef};
+
+        let table_schema: ArrowSchemaRef = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "id",
+            DataType::Int64,
+            false,
+        )]));
+        // The incoming batch declares the new column non-nullable, but existing
+        // rows have no values for it, so the merged schema must mark it nullable.
+        let batch_schema: ArrowSchemaRef = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int64, false),
+            ArrowField::new("country_code", DataType::Utf8, false),
+        ]));
+
+        let merged = merge_arrow_schema(table_schema, batch_schema, true).unwrap();
+        assert!(
+            merged
+                .field_with_name("country_code")
+                .unwrap()
+                .is_nullable(),
+            "newly merged columns must be nullable"
+        );
+        // Pre-existing columns keep their own nullability.
+        assert!(!merged.field_with_name("id").unwrap().is_nullable());
+    }
+
+    #[test]
+    fn merge_arrow_schema_new_nested_field_is_nullable() {
+        use super::merge_arrow_schema;
+        use arrow_schema::{Schema as ArrowSchema, SchemaRef as ArrowSchemaRef};
+
+        let table_schema: ArrowSchemaRef = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "s",
+            DataType::Struct(vec![ArrowField::new("a", DataType::Int64, false)].into()),
+            true,
+        )]));
+        let batch_schema: ArrowSchemaRef = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "s",
+            DataType::Struct(
+                vec![
+                    ArrowField::new("a", DataType::Int64, false),
+                    ArrowField::new("b", DataType::Utf8, false),
+                ]
+                .into(),
+            ),
+            true,
+        )]));
+
+        let merged = merge_arrow_schema(table_schema, batch_schema, true).unwrap();
+        let merged_struct = merged.field_with_name("s").unwrap();
+        let DataType::Struct(children) = merged_struct.data_type() else {
+            panic!("expected struct field");
+        };
+        let new_child = children
+            .iter()
+            .find(|f| f.name() == "b")
+            .expect("merged struct should contain new field b");
+        assert!(
+            new_child.is_nullable(),
+            "newly merged nested columns must be nullable"
+        );
     }
 }

@@ -1,6 +1,7 @@
 //! Helper module to check if a transaction can be committed in case of conflicting commits.
 use std::collections::HashSet;
 
+use delta_kernel::table_features::TableFeature;
 use delta_kernel::table_properties::IsolationLevel;
 
 use super::CommitInfo;
@@ -8,7 +9,10 @@ use crate::DeltaTableError;
 #[cfg(feature = "datafusion")]
 use crate::delta_datafusion::DataFusionMixins;
 use crate::errors::DeltaResult;
-use crate::kernel::{Action, Add, LogDataHandler, Metadata, Protocol, Remove, Transaction};
+use crate::kernel::{
+    Action, Add, ConflictReadSet, Metadata, Protocol, ProtocolExt as _, Remove, Transaction,
+    Version,
+};
 use crate::logstore::{LogStore, get_actions};
 use crate::protocol::DeltaOperation;
 use crate::table::config::TablePropertiesExt as _;
@@ -17,11 +21,11 @@ use crate::table::config::TablePropertiesExt as _;
 use super::state::AddContainer;
 #[cfg(feature = "datafusion")]
 use datafusion::logical_expr::Expr;
-#[cfg(feature = "datafusion")]
 use itertools::Either;
 
 /// Exceptions raised during commit conflict resolution
 #[derive(thiserror::Error, Debug)]
+#[non_exhaustive]
 pub enum CommitConflictError {
     /// This exception occurs when a concurrent operation adds files in the same partition
     /// (or anywhere in an un-partitioned table) that your operation reads. The file additions
@@ -109,15 +113,17 @@ pub(crate) struct TransactionInfo<'a> {
     /// delta log actions that the transaction wants to commit
     actions: &'a [Action],
     /// read [`DeltaTableState`] used for the transaction
-    read_snapshot: LogDataHandler<'a>,
+    read_snapshot: ConflictReadSet<'a>,
     /// Whether the transaction tainted the whole table
     read_whole_table: bool,
+    /// Files read by the transaction, if known. Otherwise derived from `read_predicates`
+    read_files: Option<&'a [Add]>,
 }
 
 impl<'a> TransactionInfo<'a> {
     #[cfg(feature = "datafusion")]
     pub fn try_new(
-        read_snapshot: LogDataHandler<'a>,
+        read_snapshot: ConflictReadSet<'a>,
         read_predicates: Option<String>,
         actions: &'a [Action],
         read_whole_table: bool,
@@ -125,17 +131,12 @@ impl<'a> TransactionInfo<'a> {
         use datafusion::prelude::SessionContext;
 
         let session = SessionContext::new();
+        let log_data = read_snapshot.log_data();
         let read_predicates = read_predicates
-            .map(|pred| read_snapshot.parse_predicate_expression(pred, &session.state()))
+            .map(|pred| log_data.parse_predicate_expression(pred, &session.state()))
             .transpose()?;
 
-        let mut read_app_ids = HashSet::<String>::new();
-        for action in actions.iter() {
-            if let Action::Txn(Transaction { app_id, .. }) = action {
-                read_app_ids.insert(app_id.clone());
-            }
-        }
-
+        // read_app_ids is computed from `actions` inside Self::new; no need to duplicate it here.
         Ok(Self::new(
             read_snapshot,
             read_predicates,
@@ -146,7 +147,7 @@ impl<'a> TransactionInfo<'a> {
 
     #[cfg(feature = "datafusion")]
     pub fn new(
-        read_snapshot: LogDataHandler<'a>,
+        read_snapshot: ConflictReadSet<'a>,
         read_predicates: Option<Expr>,
         actions: &'a [Action],
         read_whole_table: bool,
@@ -164,12 +165,13 @@ impl<'a> TransactionInfo<'a> {
             actions,
             read_snapshot,
             read_whole_table,
+            read_files: None,
         }
     }
 
     #[cfg(not(feature = "datafusion"))]
     pub fn try_new(
-        read_snapshot: LogDataHandler<'a>,
+        read_snapshot: ConflictReadSet<'a>,
         read_predicates: Option<String>,
         actions: &'a Vec<Action>,
         read_whole_table: bool,
@@ -187,7 +189,14 @@ impl<'a> TransactionInfo<'a> {
             actions,
             read_snapshot,
             read_whole_table,
+            read_files: None,
         })
+    }
+
+    /// Set the files read by the transaction
+    pub fn with_read_files(mut self, read_files: Option<&'a [Add]>) -> Self {
+        self.read_files = read_files;
+        self
     }
 
     /// Whether the transaction changed the tables metadatas
@@ -202,27 +211,41 @@ impl<'a> TransactionInfo<'a> {
     pub fn read_files(&self) -> Result<impl Iterator<Item = Add> + '_, CommitConflictError> {
         use crate::delta_datafusion::files_matching_predicate;
 
-        if let Some(predicate) = &self.read_predicates {
-            Ok(Either::Left(
+        if let Some(read_files) = self.read_files {
+            Ok(Either::Left(read_files.iter().cloned()))
+        } else if let Some(predicate) = &self.read_predicates {
+            Ok(Either::Right(Either::Left(
                 files_matching_predicate(
-                    self.read_snapshot.clone(),
+                    self.read_snapshot.log_data(),
                     std::slice::from_ref(predicate),
                 )
                 .map_err(|err| CommitConflictError::Predicate {
                     source: Box::new(err),
                 })?,
-            ))
+            )))
         } else {
-            Ok(Either::Right(
-                self.read_snapshot.iter().map(|f| f.add_action()),
-            ))
+            Ok(Either::Right(Either::Right(
+                self.read_snapshot
+                    .log_data()
+                    .into_iter()
+                    .map(|f| f.to_add()),
+            )))
         }
     }
 
     #[cfg(not(feature = "datafusion"))]
     /// Files read by the transaction
     pub fn read_files(&self) -> Result<impl Iterator<Item = Add> + '_, CommitConflictError> {
-        Ok(self.read_snapshot.iter().map(|f| f.add_action()))
+        if let Some(read_files) = self.read_files {
+            Ok(Either::Left(read_files.iter().cloned()))
+        } else {
+            Ok(Either::Right(
+                self.read_snapshot
+                    .log_data()
+                    .into_iter()
+                    .map(|f| f.to_add()),
+            ))
+        }
     }
 
     /// Whether the whole table was read during the transaction
@@ -241,8 +264,8 @@ pub(crate) struct WinningCommitSummary {
 impl WinningCommitSummary {
     pub async fn try_new(
         log_store: &dyn LogStore,
-        read_version: i64,
-        winning_commit_version: i64,
+        read_version: Version,
+        winning_commit_version: Version,
     ) -> DeltaResult<Self> {
         // NOTE using assert, since a wrong version would right now mean a bug in our code.
         assert_eq!(winning_commit_version, read_version + 1);
@@ -271,9 +294,8 @@ impl WinningCommitSummary {
     pub fn metadata_updates(&self) -> Vec<Metadata> {
         self.actions
             .iter()
-            .cloned()
             .filter_map(|action| match action {
-                Action::Metadata(metadata) => Some(metadata),
+                Action::Metadata(metadata) => Some(metadata.clone()),
                 _ => None,
             })
             .collect()
@@ -282,9 +304,8 @@ impl WinningCommitSummary {
     pub fn app_level_transactions(&self) -> HashSet<String> {
         self.actions
             .iter()
-            .cloned()
             .filter_map(|action| match action {
-                Action::Txn(txn) => Some(txn.app_id),
+                Action::Txn(txn) => Some(txn.app_id.clone()),
                 _ => None,
             })
             .collect()
@@ -293,9 +314,8 @@ impl WinningCommitSummary {
     pub fn protocol(&self) -> Vec<Protocol> {
         self.actions
             .iter()
-            .cloned()
             .filter_map(|action| match action {
-                Action::Protocol(protocol) => Some(protocol),
+                Action::Protocol(protocol) => Some(protocol.clone()),
                 _ => None,
             })
             .collect()
@@ -304,9 +324,8 @@ impl WinningCommitSummary {
     pub fn removed_files(&self) -> Vec<Remove> {
         self.actions
             .iter()
-            .cloned()
             .filter_map(|action| match action {
-                Action::Remove(remove) => Some(remove),
+                Action::Remove(remove) => Some(remove.clone()),
                 _ => None,
             })
             .collect()
@@ -315,9 +334,8 @@ impl WinningCommitSummary {
     pub fn added_files(&self) -> Vec<Add> {
         self.actions
             .iter()
-            .cloned()
             .filter_map(|action| match action {
-                Action::Add(add) => Some(add),
+                Action::Add(add) => Some(add.clone()),
                 _ => None,
             })
             .collect()
@@ -369,6 +387,7 @@ impl<'a> ConflictChecker<'a> {
                     op,
                     &transaction_info
                         .read_snapshot
+                        .log_data()
                         .table_properties()
                         .isolation_level(),
                 ) {
@@ -380,6 +399,7 @@ impl<'a> ConflictChecker<'a> {
             .unwrap_or_else(|| {
                 transaction_info
                     .read_snapshot
+                    .log_data()
                     .table_properties()
                     .isolation_level()
             });
@@ -410,15 +430,55 @@ impl<'a> ConflictChecker<'a> {
         for p in self.winning_commit_summary.protocol() {
             let (win_read, curr_read) = (
                 p.min_reader_version(),
-                self.txn_info.read_snapshot.protocol().min_reader_version(),
+                self.txn_info
+                    .read_snapshot
+                    .log_data()
+                    .protocol()
+                    .min_reader_version(),
             );
             let (win_write, curr_write) = (
                 p.min_writer_version(),
-                self.txn_info.read_snapshot.protocol().min_writer_version(),
+                self.txn_info
+                    .read_snapshot
+                    .log_data()
+                    .protocol()
+                    .min_writer_version(),
             );
-            if curr_read < win_read || win_write < curr_write {
+            // curr_read < win_read: our reader capability is below the new minimum — can't read this format.
+            // curr_write < win_write: our writer capability is below the new minimum — can't safely write.
+            if curr_read < win_read || curr_write < win_write {
                 return Err(CommitConflictError::ProtocolChanged(format!(
                     "required read/write {win_read}/{win_write}, current read/write {curr_read}/{curr_write}"
+                )));
+            };
+
+            // A table feature can be enabled without moving the protocol versions, in which
+            // case the comparison above sees nothing. Enabling one still changes what a valid
+            // commit looks like, and the requirement may live outside the Metadata action that
+            // `check_no_metadata_updates` guards: clustering, for example, carries its
+            // per-column statistics requirement in a DomainMetadata action. Our transaction was
+            // built without knowing about the feature, so treat it as a protocol change.
+            let curr_reader_features = self
+                .txn_info
+                .read_snapshot
+                .log_data()
+                .protocol()
+                .reader_features_set();
+            let curr_writer_features = self
+                .txn_info
+                .read_snapshot
+                .log_data()
+                .protocol()
+                .writer_features_set();
+            let added_reader =
+                newly_enabled_features(&p.reader_features_set(), &curr_reader_features);
+            let added_writer =
+                newly_enabled_features(&p.writer_features_set(), &curr_writer_features);
+            if !added_reader.is_empty() || !added_writer.is_empty() {
+                return Err(CommitConflictError::ProtocolChanged(format!(
+                    "winning commit enabled table features, reader [{}], writer [{}]",
+                    added_reader.join(", "),
+                    added_writer.join(", ")
                 )));
             };
         }
@@ -479,13 +539,16 @@ impl<'a> ConflictChecker<'a> {
                     &self.txn_info.read_predicates,
                     self.txn_info.read_whole_table(),
                 ) {
-                    let arrow_schema = self.txn_info.read_snapshot.read_schema();
-                    let partition_columns = &self
+                    let read_snapshot = self.txn_info.read_snapshot.log_data();
+                    let arrow_schema = read_snapshot.read_schema();
+                    let partition_columns = self
                         .txn_info
                         .read_snapshot
+                        .log_data()
                         .metadata()
-                        .partition_columns();
-                    AddContainer::new(&added_files_to_check, partition_columns, arrow_schema)
+                        .partition_columns()
+                        .to_vec();
+                    AddContainer::new(&added_files_to_check, &partition_columns, arrow_schema)
                         .predicate_matches(predicate.clone())
                         .map_err(|err| CommitConflictError::Predicate {
                             source: Box::new(err),
@@ -560,9 +623,8 @@ impl<'a> ConflictChecker<'a> {
             .txn_info
             .actions
             .iter()
-            .cloned()
             .filter_map(|action| match action {
-                Action::Remove(remove) => Some(remove.path),
+                Action::Remove(remove) => Some(remove.path.clone()),
                 _ => None,
             })
             .collect();
@@ -570,8 +632,7 @@ impl<'a> ConflictChecker<'a> {
             .winning_commit_summary
             .removed_files()
             .iter()
-            .cloned()
-            .map(|r| r.path)
+            .map(|r| r.path.clone())
             .collect();
         let intersection: HashSet<&String> = txn_deleted_files
             .intersection(&winning_deleted_files)
@@ -603,6 +664,24 @@ impl<'a> ConflictChecker<'a> {
             Ok(())
         }
     }
+}
+
+/// Names of the features present in `winning` but not in `current`, sorted for a stable message.
+fn newly_enabled_features(
+    winning: &Option<HashSet<TableFeature>>,
+    current: &Option<HashSet<TableFeature>>,
+) -> Vec<String> {
+    let Some(winning) = winning else {
+        return Vec::new();
+    };
+    let empty = HashSet::new();
+    let current = current.as_ref().unwrap_or(&empty);
+    let mut added: Vec<String> = winning
+        .difference(current)
+        .map(|feature| feature.to_string())
+        .collect();
+    added.sort();
+    added
 }
 
 // implementation and comments adopted from
@@ -716,8 +795,9 @@ mod tests {
         let setup_actions = setup.unwrap_or_else(init_table_actions);
         let state = DeltaTableState::from_actions(setup_actions).await.unwrap();
         let snapshot = state.snapshot();
+        let conflict_read_set = ConflictReadSet::from_log_data_for_test(snapshot.log_data());
         let transaction_info =
-            TransactionInfo::new(snapshot.log_data(), reads, &actions, read_whole_table);
+            TransactionInfo::new(conflict_read_set, reads, &actions, read_whole_table);
         let summary = WinningCommitSummary {
             actions: concurrent,
             commit_info: None,
@@ -866,6 +946,142 @@ mod tests {
             result,
             Err(CommitConflictError::ProtocolChanged(_))
         ));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "datafusion")]
+    async fn test_protocol_writer_upgrade_conflicts_with_lower_version_writer() {
+        // Winning commit raises min_writer_version from the default to 4.
+        // Our transaction was written against a lower-version table — it must be rejected.
+        // This specifically validates the direction of the writer-version comparison
+        // (curr_write < win_write must fire, NOT the old win_write < curr_write).
+        let file = simple_add(true, "1", "10").into();
+        let result = execute_test(
+            None,
+            None,
+            // winning commit: protocol with higher min_writer_version
+            vec![ActionFactory::protocol(Some(1), Some(4), None::<Vec<_>>, None::<Vec<_>>).into()],
+            vec![file],
+            false,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(CommitConflictError::ProtocolChanged(_))),
+            "A winning commit that raises min_writer_version must be rejected: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "datafusion")]
+    async fn test_concurrent_writer_feature_enabled_without_version_bump() {
+        // Winning commit keeps min_reader/min_writer at (3, 7) and enables a writer
+        // feature the read snapshot did not have. The protocol numbers are unchanged, so
+        // the version comparison cannot see it, but the set of valid commits did change.
+        let setup = vec![
+            ActionFactory::protocol(
+                Some(3),
+                Some(7),
+                Some(vec![TableFeature::DeletionVectors]),
+                Some(vec![TableFeature::DeletionVectors]),
+            )
+            .into(),
+            ActionFactory::metadata(TestSchemas::simple(), None::<Vec<&str>>, None).into(),
+        ];
+        let file = simple_add(true, "1", "10").into();
+        let result = execute_test(
+            Some(setup),
+            None,
+            vec![
+                ActionFactory::protocol(
+                    Some(3),
+                    Some(7),
+                    Some(vec![TableFeature::DeletionVectors]),
+                    Some(vec![
+                        TableFeature::DeletionVectors,
+                        TableFeature::ClusteredTable,
+                    ]),
+                )
+                .into(),
+            ],
+            vec![file],
+            false,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(CommitConflictError::ProtocolChanged(_))),
+            "A winning commit enabling a new writer feature must be rejected: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "datafusion")]
+    async fn test_concurrent_reader_writer_feature_enabled_without_version_bump() {
+        // Same as above for a feature that is listed on both sides. The kernel rejects a
+        // ReaderWriter feature that appears in readerFeatures alone, so a reader-only
+        // difference cannot be constructed: ColumnMapping lands in both sets.
+        let setup = vec![
+            ActionFactory::protocol(Some(3), Some(7), Some(vec![]), Some(vec![])).into(),
+            ActionFactory::metadata(TestSchemas::simple(), None::<Vec<&str>>, None).into(),
+        ];
+        let file = simple_add(true, "1", "10").into();
+        let result = execute_test(
+            Some(setup),
+            None,
+            vec![
+                ActionFactory::protocol(
+                    Some(3),
+                    Some(7),
+                    Some(vec![TableFeature::ColumnMapping]),
+                    Some(vec![TableFeature::ColumnMapping]),
+                )
+                .into(),
+            ],
+            vec![file],
+            false,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(CommitConflictError::ProtocolChanged(_))),
+            "A winning commit enabling a new reader feature must be rejected: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "datafusion")]
+    async fn test_concurrent_protocol_rewrite_without_new_features_is_allowed() {
+        // A winning commit that re-states the same protocol adds no capability
+        // requirement, so an ordinary append must still be allowed through.
+        let setup = vec![
+            ActionFactory::protocol(
+                Some(3),
+                Some(7),
+                Some(vec![TableFeature::DeletionVectors]),
+                Some(vec![TableFeature::DeletionVectors]),
+            )
+            .into(),
+            ActionFactory::metadata(TestSchemas::simple(), None::<Vec<&str>>, None).into(),
+        ];
+        let file = simple_add(true, "1", "10").into();
+        let result = execute_test(
+            Some(setup),
+            None,
+            vec![
+                ActionFactory::protocol(
+                    Some(3),
+                    Some(7),
+                    Some(vec![TableFeature::DeletionVectors]),
+                    Some(vec![TableFeature::DeletionVectors]),
+                )
+                .into(),
+            ],
+            vec![file],
+            false,
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "Re-stating the same protocol must not conflict: {result:?}"
+        );
     }
 
     #[tokio::test]
@@ -1070,10 +1286,41 @@ mod tests {
             false,
         )
         .await;
-        // Should still fail - even with data_change = false, can't delete the same file twice
+        // Must conflict: both compactions rewrite the file's rows into their own new file, so
+        // letting both commit duplicates those rows. Spark checks every RemoveFile here too.
         assert!(
             matches!(result, Err(CommitConflictError::ConcurrentDeleteDelete)),
-            "Concurrent double delete should conflict even with data_change=false"
+            "Concurrent compaction removes (data_change=false) on the same file should raise ConcurrentDeleteDelete: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "datafusion")]
+    async fn test_compaction_remove_conflicts_with_real_delete() {
+        // OPTIMIZE compaction removed file F (data_change=false) and moved its rows into a new file.
+        // Current transaction also wants to delete F (data_change=true, real logical delete).
+        // Removing F again would not delete those rows, so this must conflict.
+        let file = simple_add(true, "1", "10");
+        let mut setup_actions = init_table_actions();
+        setup_actions.push(file.clone().into());
+
+        // Winning commit: OPTIMIZE removes the file (physical-only, data_change=false)
+        let compaction_remove = ActionFactory::remove(&file, false);
+
+        // Current txn: real delete of the same file (data_change=true)
+        let real_remove = ActionFactory::remove(&file, true);
+
+        let result = execute_test(
+            Some(setup_actions),
+            None,
+            vec![compaction_remove.into()],
+            vec![real_remove.into()],
+            false,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(CommitConflictError::ConcurrentDeleteDelete)),
+            "Compaction remove (data_change=false) should conflict with a concurrent real delete: {result:?}"
         );
     }
 
@@ -1139,6 +1386,33 @@ mod tests {
             result.is_ok(),
             "Disjoint partition writes should not conflict"
         );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "datafusion")]
+    async fn test_explicit_read_files_still_conflict_when_read_whole_table() {
+        use crate::table::state::DeltaTableState;
+
+        let file_read = simple_add(true, "1", "10");
+        let file_unread = simple_add(true, "100", "200");
+        let mut setup_actions = init_table_actions();
+        setup_actions.push(file_read.clone().into());
+        setup_actions.push(file_unread.clone().into());
+        let state = DeltaTableState::from_actions(setup_actions).await.unwrap();
+        let conflict_read_set =
+            ConflictReadSet::from_log_data_for_test(state.snapshot().log_data());
+        let actions = vec![simple_add(true, "1", "10").into()];
+        let read_files = [file_read];
+        let transaction_info = TransactionInfo::new(conflict_read_set, None, &actions, true)
+            .with_read_files(Some(&read_files));
+        let summary = WinningCommitSummary {
+            actions: vec![ActionFactory::remove(&file_unread, true).into()],
+            commit_info: None,
+        };
+        assert!(matches!(
+            ConflictChecker::new(transaction_info, summary, None).check_conflicts(),
+            Err(CommitConflictError::ConcurrentDeleteRead)
+        ));
     }
 
     #[tokio::test]

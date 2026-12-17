@@ -28,6 +28,25 @@ alter the schema as part of an overwrite pass in `schema_mode="overwrite"` or `s
 `schema_mode="overwrite"` will completely overwrite the schema, even if columns are dropped; merge will append the new columns
 and fill missing columns with `null`. `schema_mode="merge"` is also supported on append operations.
 
+When replacing the entire table with `mode="overwrite"` and `schema_mode="overwrite"`,
+you may also provide a different `partition_by` value to replace the table's
+partition columns. This is only supported for full table overwrites. Overwrites
+that use a `predicate` (also known as `replaceWhere`) must keep the existing
+partition columns because they replace only a subset of the table.
+
+## Generated column expressions
+
+delta-rs evaluates generated column expressions using
+[DataFusion SQL semantics](https://datafusion.apache.org/user-guide/sql/index.html),
+which can differ from Spark SQL. For an integer column `n` containing `7`,
+`n / 2` uses integer division in delta-rs, producing `3.0` in a generated `double`
+column, while Spark produces `3.5`. Use `CAST(n AS DOUBLE) / 2` for floating-point
+division. Similarly, `concat(s, 'x')` produces `'x'` in delta-rs and `NULL` in Spark
+when `s` is `NULL`.
+
+When writing a table from multiple engines, choose and test expressions that
+produce the same results in each engine, including their type and NULL handling.
+
 ## Overwriting part of the table data using a predicate
 
 !!! note
@@ -86,3 +105,8 @@ data = pa.table(
 
 write_deltalake(table_path, data, writer_properties=wp)
 ```
+
+## Tuning writes with environment variables
+
+Writer memory and concurrency can be tuned with `DELTARS_*` environment
+variables; see [Environment variables](../environment-variables.md).

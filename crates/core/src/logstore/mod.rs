@@ -17,7 +17,7 @@
 //! Two main abstractions govern the file operations [`LogStore`] and [`ObjectStore`].
 //!
 //! [`LogStore`]s are scoped to individual tables and are responsible for maintaining proper
-//! behaviours and ensuring consistency during the metadata phase. The correctness is predicated
+//! behaviors and ensuring consistency during the metadata phase. The correctness is predicated
 //! on the atomicity and durability guarantees of the implementation of this interface.
 //!
 //! - Atomic visibility: Partial writes must not be visible to readers.
@@ -48,21 +48,22 @@
 //! ## Configuration
 //!
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Cursor};
 use std::sync::{Arc, LazyLock};
 
 use bytes::Bytes;
 #[cfg(feature = "datafusion")]
 use datafusion::datasource::object_store::ObjectStoreUrl;
-use delta_kernel::engine::default::DefaultEngine;
-use delta_kernel::engine::default::executor::tokio::{
-    TokioBackgroundExecutor, TokioMultiThreadExecutor,
-};
 use delta_kernel::log_segment::LogSegment;
 use delta_kernel::path::{LogPathFileType, ParsedLogPath};
-use delta_kernel::{AsAny, Engine};
+use delta_kernel::{AsAny, Engine, LogPath};
+use delta_kernel_default_engine::DefaultEngineBuilder;
+use delta_kernel_default_engine::executor::tokio::{
+    TokioBackgroundExecutor, TokioMultiThreadExecutor,
+};
 use futures::StreamExt;
 use object_store::ObjectStoreScheme;
-use object_store::{Error as ObjectStoreError, ObjectStore, path::Path};
+use object_store::{Error as ObjectStoreError, ObjectStore, ObjectStoreExt as _, path::Path};
 use regex::Regex;
 use serde::de::{Error, SeqAccess, Visitor};
 use serde::ser::SerializeSeq;
@@ -71,30 +72,39 @@ use serde_json::Deserializer;
 use tokio::runtime::RuntimeFlavor;
 use tracing::*;
 use url::Url;
-use uuid::Uuid;
 
 use crate::kernel::transaction::TransactionError;
-use crate::kernel::{Action, spawn_blocking_with_span};
+use crate::kernel::{Action, CommitInfo, Version, spawn_blocking_with_span};
 use crate::table::normalize_table_url;
 use crate::{DeltaResult, DeltaTableError};
 
+pub use self::committer::{
+    CommitResponse, CommitStrategy, Committer, FileSystemCommitter, PayloadKind,
+};
 pub use self::config::StorageConfig;
 pub use self::factories::{
     LogStoreFactory, LogStoreFactoryRegistry, ObjectStoreFactory, ObjectStoreFactoryRegistry,
     logstore_factories, object_store_factories, store_for,
 };
+pub(crate) use self::scope::with_operation;
+pub use self::scope::{OperationContext, OperationScope, OperationTransaction, ScopeClosed};
 pub use self::storage::utils::commit_uri_from_version;
 pub use self::storage::{
     DefaultObjectStoreRegistry, DeltaIOStorageBackend, IORuntime, ObjectStoreRef,
-    ObjectStoreRegistry, ObjectStoreRetryExt,
+    ObjectStoreRegistry, ObjectStoreRetryExt, client_options_from_certificate,
 };
 /// Convenience re-export of the object store crate
 pub use ::object_store;
 
+pub mod committer;
 pub mod config;
 pub(crate) mod default_logstore;
 pub(crate) mod factories;
+pub mod scope;
 pub(crate) mod storage;
+
+/// Parquet reader for object storage
+pub mod parquet_reader;
 
 /// Internal trait to handle object store configuration and initialization.
 trait LogStoreFactoryExt {
@@ -174,17 +184,118 @@ pub(crate) static DELTA_LOG_REGEX: LazyLock<Regex> =
 /// let logstore = logstore_for(&location, storage_config).expect("Failed to get a logstore");
 /// ```
 pub fn logstore_for(location: &Url, storage_config: StorageConfig) -> DeltaResult<LogStoreRef> {
+    // Windows UNC paths (`\\server\share\...`) become `file://server/share/...` URLs after
+    // canonicalization. Routing those through `object_store::parse_url_opts` silently drops the
+    // host (see arrow-rs-object-store#715), so detect them up front and build a
+    // `LocalFileSystem::new_with_prefix(\\server\share)` directly. The kernel-facing URL is
+    // rewritten to be share-relative so the rest of the pipeline (PrefixStore decoration, etc.)
+    // works without further special casing.
+    #[cfg(target_os = "windows")]
+    if let Some((unc_prefix, share_relative)) = split_unc_url(location) {
+        debug!(
+            "UNC table location detected; building LocalFileSystem rooted at {unc_prefix:?} \
+             with share-relative URL {share_relative}"
+        );
+        let store: ObjectStoreRef = Arc::new(
+            object_store::local::LocalFileSystem::new_with_prefix(&unc_prefix)?,
+        );
+        let store = if let Some(runtime) = &storage_config.runtime {
+            Arc::new(DeltaIOStorageBackend::new(store, runtime.clone())) as Arc<dyn ObjectStore>
+        } else {
+            store
+        };
+        return logstore_with(store, &share_relative, storage_config);
+    }
+
     // turn location into scheme
     let scheme = Url::parse(&format!("{}://", location.scheme()))
         .map_err(|_| DeltaTableError::InvalidTableLocation(location.clone().into()))?;
 
-    if let Some(entry) = object_store_factories().get(&scheme) {
+    // Clone the factory and release the registry entry before the call. A factory that registers
+    // handlers needs write lock that might cause a deadlock.
+    let factory = object_store_factories()
+        .get(&scheme)
+        .map(|entry| entry.value().clone());
+    if let Some(factory) = factory {
         debug!("Found a storage provider for {scheme} ({location})");
-        let (root_store, _prefix) = entry.value().parse_url_opts(location, &storage_config)?;
+        let (root_store, _prefix) = factory.parse_url_opts(location, &storage_config)?;
         return logstore_with(root_store, location, storage_config);
     }
 
     Err(DeltaTableError::InvalidTableLocation(location.to_string()))
+}
+
+/// URL scheme used internally for UNC-backed tables. The kernel validates `file://` URLs by
+/// calling `Url::to_file_path()`, which rejects share-relative paths on Windows (no drive
+/// letter). Using a non-file scheme makes the kernel treat it as a generic URL, skipping
+/// filesystem validation while preserving correct path math for the prefixed `LocalFileSystem`.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const DELTA_UNC_SCHEME: &str = "delta-unc";
+
+/// Query parameter key used to store the UNC prefix (`\\server\share`) inside a `delta-unc` URL.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const DELTA_UNC_PREFIX_KEY: &str = "unc_prefix";
+
+/// Split a `file://server/share/...` URL produced from a Windows UNC path into
+/// `(\\server\share PathBuf, share-relative delta-unc:/// URL)`.
+///
+/// The returned URL uses the `delta-unc` scheme so the kernel skips `to_file_path()` validation.
+///
+/// Returns `None` for URLs that are not UNC-shaped (any non-`file` scheme, no host, the
+/// `localhost` sentinel, or a missing share segment). Defined cross-platform so it can be unit
+/// tested anywhere; only [`logstore_for`] consumes it on Windows.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn split_unc_url(location: &Url) -> Option<(std::path::PathBuf, Url)> {
+    use percent_encoding::percent_decode_str;
+
+    if location.scheme() != "file" {
+        return None;
+    }
+    let host = location.host_str()?;
+    if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+
+    let mut segments = location.path_segments()?;
+    let share_encoded = segments.next()?;
+    if share_encoded.is_empty() {
+        return None;
+    }
+    let share = percent_decode_str(share_encoded)
+        .decode_utf8()
+        .ok()?
+        .into_owned();
+
+    let prefix = std::path::PathBuf::from(format!(r"\\{host}\{share}"));
+
+    let rest: Vec<&str> = segments.collect();
+    let mut new_path = String::from("/");
+    new_path.push_str(&rest.join("/"));
+    if location.path().ends_with('/') && !new_path.ends_with('/') {
+        new_path.push('/');
+    }
+
+    // `file:` is a "special" scheme in the URL spec — set_scheme() cannot change it to a
+    // non-special scheme. Construct the delta-unc URL from scratch instead.
+    // Encode the UNC prefix as a query parameter so that `to_uri` can reconstruct real
+    // filesystem paths (e.g. `\\server\share\table\file.parquet`).
+    let prefix_str = prefix.to_str()?;
+    let encoded_prefix =
+        percent_encoding::utf8_percent_encode(prefix_str, percent_encoding::NON_ALPHANUMERIC);
+    let share_relative = Url::parse(&format!(
+        "{DELTA_UNC_SCHEME}://{new_path}?{DELTA_UNC_PREFIX_KEY}={encoded_prefix}"
+    ))
+    .ok()?;
+
+    Some((prefix, share_relative))
+}
+
+/// Extract the UNC prefix (e.g. `\\server\share`) from a `delta-unc` URL's query parameter.
+#[cfg(target_os = "windows")]
+fn extract_unc_prefix(url: &Url) -> Option<String> {
+    url.query_pairs()
+        .find(|(key, _)| key == DELTA_UNC_PREFIX_KEY)
+        .map(|(_, value)| value.into_owned())
 }
 
 /// Return the [LogStoreRef] using the given [ObjectStoreRef]
@@ -209,11 +320,21 @@ pub fn logstore_with(
 
 /// Holder whether it's tmp_commit path or commit bytes
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum CommitOrBytes {
     /// Path of the tmp commit, to be used by logstores which use CopyIfNotExists
     TmpCommit(Path),
     /// Bytes of the log, to be used by logstoers which use Conditional Put
     LogBytes(Bytes),
+}
+
+/// The logtail for a catalog managed table
+#[derive(Clone)]
+pub struct CatalogLogTail {
+    /// The tail log paths
+    pub log_tail: Vec<LogPath>,
+    /// The table's latest version
+    pub max_version: Version,
 }
 
 /// Configuration parameters for a log store
@@ -226,19 +347,24 @@ pub struct LogStoreConfig {
 }
 
 impl LogStoreConfig {
+    /// Create a new config for the given table `location`, normalizing the URL form.
     pub fn new(location: &Url, options: StorageConfig) -> Self {
         let location = normalize_table_url(location);
         Self { location, options }
     }
 
+    /// Returns the normalized root URL of the table this config describes.
     pub fn location(&self) -> &Url {
         &self.location
     }
 
+    /// Returns the storage options used to build and decorate the object store.
     pub fn options(&self) -> &StorageConfig {
         &self.options
     }
 
+    /// Wrap a raw object `store` with the decorators (retry, limit, runtime, ...) implied by
+    /// this configuration, scoped to `table_root` (defaulting to the config's location).
     pub fn decorate_store<T: ObjectStore + Clone>(
         &self,
         store: T,
@@ -248,6 +374,7 @@ impl LogStoreConfig {
         self.options.decorate_store(store, table_url)
     }
 
+    /// Returns the global registry of object store factories used for backend discovery.
     pub fn object_store_factory(&self) -> ObjectStoreFactoryRegistry {
         self::factories::object_store_factories()
     }
@@ -258,11 +385,19 @@ impl LogStoreConfig {
 /// The correctness is predicated on the atomicity and durability guarantees of
 /// the implementation of this interface. Specifically,
 ///
-/// - Atomic visibility: Any commit created via `write_commit_entry` must become visible atomically.
+/// - Atomic visibility: Any commit created via the [`Committer`] must become visible atomically.
 /// - Mutual exclusion: Only one writer must be able to create a commit for a specific version.
 /// - Consistent listing: Once a commit entry for version `v` has been written, any future call to
 ///   `get_latest_version` must return a version >= `v`, i.e. the underlying file system entry must
 ///   become visible immediately.
+///
+/// Two seams let backends customise how an operation writes:
+///
+/// - [`LogStore::committer`] returns the commit authority. Filesystem-backed stores return a
+///   [`FileSystemCommitter`].
+/// - [`LogStore::begin_operation`] returns an [`OperationContext`] when every write of one
+///   operation must be isolated (for example on a LakeFS transaction branch). Core wraps the
+///   context and routes writes to it; the backend never sees an operation id.
 #[async_trait::async_trait]
 pub trait LogStore: Send + Sync + AsAny {
     /// Return the name of this LogStore implementation
@@ -274,38 +409,59 @@ pub trait LogStore: Send + Sync + AsAny {
     }
 
     /// Read data for commit entry with the given version.
-    async fn read_commit_entry(&self, version: i64) -> DeltaResult<Option<Bytes>>;
-
-    /// Write list of actions as delta commit entry for given version.
-    ///
-    /// This operation can be retried with a higher version in case the write
-    /// fails with [`TransactionError::VersionAlreadyExists`].
-    async fn write_commit_entry(
-        &self,
-        version: i64,
-        commit_or_bytes: CommitOrBytes,
-        operation_id: Uuid,
-    ) -> Result<(), TransactionError>;
-
-    /// Abort the commit entry for the given version.
-    async fn abort_commit_entry(
-        &self,
-        version: i64,
-        commit_or_bytes: CommitOrBytes,
-        operation_id: Uuid,
-    ) -> Result<(), TransactionError>;
+    async fn read_commit_entry(&self, version: Version) -> DeltaResult<Option<Bytes>>;
 
     /// Find latest version currently stored in the delta log.
-    async fn get_latest_version(&self, start_version: i64) -> DeltaResult<i64>;
+    async fn get_latest_version(&self, start_version: Version) -> DeltaResult<Version>;
 
-    /// Get object store, can pass operation_id for object stores linked to an operation
-    fn object_store(&self, operation_id: Option<Uuid>) -> Arc<dyn ObjectStore>;
+    /// Return catalog-provided commits for a catalog-managed table, or `None` for
+    /// filesystem-managed tables (the default).
+    async fn catalog_log_tail(&self) -> DeltaResult<Option<CatalogLogTail>> {
+        Ok(None)
+    }
 
-    fn root_object_store(&self, operation_id: Option<Uuid>) -> Arc<dyn ObjectStore>;
+    /// Whether commits to this table are ratified by a catalog.
+    fn is_catalog_managed(&self) -> bool {
+        false
+    }
 
-    fn engine(&self, operation_id: Option<Uuid>) -> Arc<dyn Engine> {
-        let store = self.root_object_store(operation_id);
-        get_engine(store)
+    /// Publish catalog-ratified commits up to `up_to` to the delta log.
+    async fn publish_logs(&self, up_to: Version) -> DeltaResult<()> {
+        let _ = up_to;
+        Ok(())
+    }
+
+    /// Get the object store rooted at the table root (`_delta_log/` is a child).
+    fn object_store(&self) -> Arc<dyn ObjectStore>;
+
+    /// Get the object store rooted at the root of the storage system (not the table root).
+    fn root_object_store(&self) -> Arc<dyn ObjectStore>;
+
+    /// Get a kernel [`Engine`] backed by this log store's root object store.
+    fn engine(&self) -> Arc<dyn Engine> {
+        get_engine(self.root_object_store())
+    }
+
+    /// The commit authority for this store.
+    ///
+    /// The default moves a temporary commit file into place with rename-if-not-exists through
+    /// [`LogStore::object_store`]. Stores with an atomic put-if-absent return a
+    /// [`FileSystemCommitter`] with [`CommitStrategy::ConditionalPut`].
+    fn committer(&self) -> Arc<dyn Committer> {
+        Arc::new(FileSystemCommitter::new(
+            self.object_store(),
+            CommitStrategy::TmpCommit,
+        ))
+    }
+
+    /// Begin an isolated write scope for one operation.
+    ///
+    /// `None` means this store needs no per-operation isolation and the operation writes through
+    /// the store directly. Backends that isolate writes return an [`OperationContext`]; core
+    /// wraps it, routes all writes of the operation to it, and ends it through
+    /// [`OperationTransaction::finish`] or [`OperationTransaction::abort`].
+    async fn begin_operation(&self) -> DeltaResult<Option<OperationContext>> {
+        Ok(None)
     }
 
     /// [Path] to Delta log
@@ -319,22 +475,22 @@ pub trait LogStore: Send + Sync + AsAny {
         &self.config().location
     }
 
+    /// Table root URL on the write target.
+    ///
+    /// Equals [`LogStore::root_url`] unless the store is operation-scoped, in which case it is the
+    /// table root inside the isolated write target. Kernel checkpoint and compaction writers use it.
+    fn write_root_url(&self) -> Url {
+        self.root_url().clone()
+    }
+
     /// [Path] to Delta log
     fn log_path(&self) -> &Path {
         &DELTA_LOG_PATH
     }
 
-    /// Generate the appropriate [Url] to use for executing an operation.
-    ///
-    ///  This can be useful for branching LogStore implementations such as LakeFS which may return
-    ///  something other than the base URL.
-    fn transaction_url(&self, _operation_id: Option<Uuid>) -> DeltaResult<Url> {
-        Ok(self.config().location().clone())
-    }
-
     /// Check if the location is a delta table location
     async fn is_delta_table_location(&self) -> DeltaResult<bool> {
-        let object_store = self.object_store(None);
+        let object_store = self.object_store();
         let dummy_url = Url::parse("http://example.com").unwrap();
         let log_path = Path::from("_delta_log");
 
@@ -344,14 +500,7 @@ pub trait LogStore: Send + Sync + AsAny {
                 Ok(meta) => {
                     let file_url = dummy_url.join(meta.location.as_ref()).unwrap();
                     if let Ok(Some(parsed_path)) = ParsedLogPath::try_from(file_url)
-                        && matches!(
-                            parsed_path.file_type,
-                            LogPathFileType::Commit
-                                | LogPathFileType::SinglePartCheckpoint
-                                | LogPathFileType::UuidCheckpoint
-                                | LogPathFileType::MultiPartCheckpoint { .. }
-                                | LogPathFileType::CompactedCommit { .. }
-                        )
+                        && parsed_path.file_type != LogPathFileType::Unknown
                     {
                         return Ok(true);
                     }
@@ -374,6 +523,10 @@ pub trait LogStore: Send + Sync + AsAny {
     /// registering/fetching. In our case the scheme is hard-coded to "delta-rs", so to get a unique
     /// host we convert the location from this `LogStore` to a valid name, combining the
     /// original scheme, host and path with invalid characters replaced.
+    ///
+    /// This is a legacy/migration helper for delta-rs DataFusion integrations that use a
+    /// synthetic per-table `delta-rs://...` URL mapping to a table-scoped (prefixed) object store.
+    /// It will not work correctly with fully-qualified file URLs (e.g. shallow clones).
     fn object_store_url(&self) -> ObjectStoreUrl {
         crate::logstore::object_store_url(&self.config().location)
     }
@@ -414,42 +567,44 @@ impl<T: LogStore + ?Sized> LogStore for Arc<T> {
         T::refresh(self).await
     }
 
-    async fn read_commit_entry(&self, version: i64) -> DeltaResult<Option<Bytes>> {
+    async fn read_commit_entry(&self, version: Version) -> DeltaResult<Option<Bytes>> {
         T::read_commit_entry(self, version).await
     }
 
-    async fn write_commit_entry(
-        &self,
-        version: i64,
-        commit_or_bytes: CommitOrBytes,
-        operation_id: Uuid,
-    ) -> Result<(), TransactionError> {
-        T::write_commit_entry(self, version, commit_or_bytes, operation_id).await
-    }
-
-    async fn abort_commit_entry(
-        &self,
-        version: i64,
-        commit_or_bytes: CommitOrBytes,
-        operation_id: Uuid,
-    ) -> Result<(), TransactionError> {
-        T::abort_commit_entry(self, version, commit_or_bytes, operation_id).await
-    }
-
-    async fn get_latest_version(&self, start_version: i64) -> DeltaResult<i64> {
+    async fn get_latest_version(&self, start_version: Version) -> DeltaResult<Version> {
         T::get_latest_version(self, start_version).await
     }
 
-    fn object_store(&self, operation_id: Option<Uuid>) -> Arc<dyn ObjectStore> {
-        T::object_store(self, operation_id)
+    async fn catalog_log_tail(&self) -> DeltaResult<Option<CatalogLogTail>> {
+        T::catalog_log_tail(self).await
     }
 
-    fn root_object_store(&self, operation_id: Option<Uuid>) -> Arc<dyn ObjectStore> {
-        T::root_object_store(self, operation_id)
+    fn is_catalog_managed(&self) -> bool {
+        T::is_catalog_managed(self)
     }
 
-    fn engine(&self, operation_id: Option<Uuid>) -> Arc<dyn Engine> {
-        T::engine(self, operation_id)
+    async fn publish_logs(&self, up_to: Version) -> DeltaResult<()> {
+        T::publish_logs(self, up_to).await
+    }
+
+    fn object_store(&self) -> Arc<dyn ObjectStore> {
+        T::object_store(self)
+    }
+
+    fn root_object_store(&self) -> Arc<dyn ObjectStore> {
+        T::root_object_store(self)
+    }
+
+    fn engine(&self) -> Arc<dyn Engine> {
+        T::engine(self)
+    }
+
+    fn committer(&self) -> Arc<dyn Committer> {
+        T::committer(self)
+    }
+
+    async fn begin_operation(&self) -> DeltaResult<Option<OperationContext>> {
+        T::begin_operation(self).await
     }
 
     fn to_uri(&self, location: &Path) -> String {
@@ -458,6 +613,10 @@ impl<T: LogStore + ?Sized> LogStore for Arc<T> {
 
     fn root_url(&self) -> &Url {
         T::root_url(self)
+    }
+
+    fn write_root_url(&self) -> Url {
+        T::write_root_url(self)
     }
 
     fn log_path(&self) -> &Path {
@@ -481,14 +640,16 @@ impl<T: LogStore + ?Sized> LogStore for Arc<T> {
 pub(crate) fn get_engine(store: Arc<dyn ObjectStore>) -> Arc<dyn Engine> {
     let handle = tokio::runtime::Handle::current();
     match handle.runtime_flavor() {
-        RuntimeFlavor::MultiThread => Arc::new(DefaultEngine::new_with_executor(
-            store,
-            Arc::new(TokioMultiThreadExecutor::new(handle)),
-        )),
-        RuntimeFlavor::CurrentThread => Arc::new(DefaultEngine::new_with_executor(
-            store,
-            Arc::new(TokioBackgroundExecutor::new()),
-        )),
+        RuntimeFlavor::MultiThread => Arc::new(
+            DefaultEngineBuilder::new(store)
+                .with_task_executor(Arc::new(TokioMultiThreadExecutor::new(handle)))
+                .build(),
+        ),
+        RuntimeFlavor::CurrentThread => Arc::new(
+            DefaultEngineBuilder::new(store)
+                .with_task_executor(Arc::new(TokioBackgroundExecutor::new()))
+                .build(),
+        ),
         _ => panic!("unsupported runtime flavor"),
     }
 }
@@ -528,21 +689,39 @@ pub(crate) fn object_store_path(table_root: &Url) -> DeltaResult<Path> {
 pub fn to_uri(root: &Url, location: &Path) -> String {
     match root.scheme() {
         "file" => {
+            let root = root.to_file_path().expect("Invalid local table URL");
+            let root = root.to_string_lossy();
             #[cfg(windows)]
-            let uri = format!(
-                "{}/{}",
-                root.as_ref().trim_end_matches('/'),
-                location.as_ref()
-            )
-            .replace("file:///", "");
-            #[cfg(unix)]
-            let uri = format!(
-                "{}/{}",
-                root.as_ref().trim_end_matches('/'),
-                location.as_ref()
-            )
-            .replace("file://", "");
-            uri
+            let root = root.replace('\\', "/");
+            format!("{}/{}", root.trim_end_matches('/'), location.as_ref())
+        }
+        #[cfg(target_os = "windows")]
+        DELTA_UNC_SCHEME => {
+            // Reconstruct a native UNC path from the prefix stored in the query parameter
+            // and the share-relative path in the URL + the file location.
+            if let Some(unc_prefix) = extract_unc_prefix(root) {
+                let table_relative = root.path().trim_start_matches('/').trim_end_matches('/');
+                if location.as_ref().is_empty() || location.as_ref() == "/" {
+                    if table_relative.is_empty() {
+                        unc_prefix
+                    } else {
+                        format!(r"{unc_prefix}\{table_relative}")
+                    }
+                } else if table_relative.is_empty() {
+                    format!(r"{unc_prefix}\{}", location.as_ref().replace('/', r"\"))
+                } else {
+                    format!(
+                        r"{unc_prefix}\{}\{}",
+                        table_relative,
+                        location.as_ref().replace('/', r"\")
+                    )
+                }
+            } else {
+                // Fallback: no prefix encoded — return the URL string
+                root.join(location.as_ref())
+                    .map(|url| url.to_string())
+                    .unwrap_or_else(|_| format!("{}/{}", root.as_ref(), location.as_ref()))
+            }
         }
         _ => {
             if location.as_ref().is_empty() || location.as_ref() == "/" {
@@ -558,7 +737,7 @@ pub fn to_uri(root: &Url, location: &Path) -> String {
 
 /// Reads a commit and gets list of actions
 pub fn get_actions(
-    version: i64,
+    version: Version,
     commit_log_bytes: &bytes::Bytes,
 ) -> Result<Vec<Action>, DeltaTableError> {
     debug!("parsing commit with version {version}...");
@@ -632,7 +811,7 @@ impl<'de> Deserialize<'de> for LogStoreConfig {
 }
 
 /// Extract version from a file name in the delta log
-pub fn extract_version_from_filename(name: &str) -> Option<i64> {
+pub fn extract_version_from_filename(name: &str) -> Option<Version> {
     DELTA_LOG_REGEX
         .captures(name)
         .map(|captures| captures.get(1).unwrap().as_str().parse().unwrap())
@@ -641,42 +820,89 @@ pub fn extract_version_from_filename(name: &str) -> Option<i64> {
 /// Default implementation for retrieving the latest version
 pub async fn get_latest_version(
     log_store: &dyn LogStore,
-    current_version: i64,
-) -> DeltaResult<i64> {
-    let current_version = if current_version < 0 {
-        0
-    } else {
-        current_version
-    };
-
-    let storage = log_store.engine(None).storage_handler();
+    current_version: Version,
+) -> DeltaResult<Version> {
+    let storage = log_store.engine().storage_handler();
     let log_root = log_store.log_root_url();
 
     let segment = spawn_blocking_with_span(move || {
-        LogSegment::for_table_changes(storage.as_ref(), log_root, current_version as u64, None)
+        LogSegment::for_table_changes(storage.as_ref(), log_root, current_version, None)
     })
     .await
     .map_err(|e| DeltaTableError::Generic(e.to_string()))?
-    .map_err(|e| {
-        if e.to_string()
-            .contains(&format!("to have version {current_version}"))
-        {
+    .map_err(|e| match e {
+        delta_kernel::KernelError::EmptyLog | delta_kernel::KernelError::MissingVersion(_) => {
             DeltaTableError::InvalidVersion(current_version)
-        } else {
-            DeltaTableError::Generic(e.to_string())
         }
+        other => DeltaTableError::Generic(other.to_string()),
     })?;
 
-    Ok(segment.end_version as i64)
+    Ok(segment.end_version)
+}
+
+/// Get all versions related to the delta table and return a tuple of a vector of versions and a
+/// vector of commit infos. We guarantee the length of the two vectors is equal
+pub async fn get_all_versions_from(
+    log_store: LogStoreRef,
+    start_version: u64,
+) -> DeltaResult<(Vec<u64>, Vec<CommitInfo>)> {
+    // Get the latest version to know our range
+    let latest_version =
+        match get_latest_version(log_store.as_ref(), start_version as Version).await {
+            Ok(v) => v,
+            Err(DeltaTableError::InvalidVersion(_)) if start_version == 0 => {
+                // If we're looking for version 0 and it's not found, this might be a new table
+                return Ok((vec![], vec![]));
+            }
+            Err(e) => return Err(e),
+        };
+
+    let mut versions = Vec::<u64>::new();
+    let mut commit_files = Vec::<CommitInfo>::new();
+    let object_store = log_store.object_store();
+
+    // Iterate through each version from start to latest
+    for version in start_version..=latest_version as u64 {
+        // Read the commit for this specific version
+        if let Some(commit_bytes) =
+            read_commit_entry(object_store.as_ref(), version as Version).await?
+        {
+            let reader = BufReader::new(Cursor::new(commit_bytes));
+            let mut found_commit_info = None;
+
+            for line in reader.lines() {
+                let action: Action = serde_json::from_str(line?.as_str())?;
+                if let Action::CommitInfo(commit_info) = action {
+                    found_commit_info = Some(commit_info);
+                    break; // We only need the first CommitInfo action per file
+                }
+            }
+
+            if let Some(commit_info) = found_commit_info {
+                versions.push(version);
+                commit_files.push(commit_info);
+            }
+        }
+    }
+
+    if versions.len() != commit_files.len() {
+        return Err(DeltaTableError::Generic(format!(
+            "Length of versions ({}) not equal to length of commit files ({})",
+            versions.len(),
+            commit_files.len()
+        )));
+    }
+
+    Ok((versions, commit_files))
 }
 
 /// Read delta log for a specific version
-#[instrument(skip(storage), fields(version = version, path = %commit_uri_from_version(version)))]
+#[instrument(skip(storage), fields(version = version, path = %commit_uri_from_version(Some(version))))]
 pub async fn read_commit_entry(
     storage: &dyn ObjectStore,
-    version: i64,
+    version: Version,
 ) -> DeltaResult<Option<Bytes>> {
-    let commit_uri = commit_uri_from_version(version);
+    let commit_uri = commit_uri_from_version(Some(version));
     match storage.get(&commit_uri).await {
         Ok(res) => {
             let bytes = res.bytes().await?;
@@ -695,16 +921,16 @@ pub async fn read_commit_entry(
 }
 
 /// Default implementation for writing a commit entry
-#[instrument(skip(storage), fields(version = version, tmp_path = %tmp_commit, commit_path = %commit_uri_from_version(version)))]
+#[instrument(skip(storage), fields(version = version, tmp_path = %tmp_commit, commit_path = %commit_uri_from_version(Some(version))))]
 pub async fn write_commit_entry(
     storage: &dyn ObjectStore,
-    version: i64,
+    version: Version,
     tmp_commit: &Path,
 ) -> Result<(), TransactionError> {
     // move temporary commit file to delta log directory
     // rely on storage to fail if the file already exists -
     storage
-        .rename_if_not_exists(tmp_commit, &commit_uri_from_version(version))
+        .rename_if_not_exists(tmp_commit, &commit_uri_from_version(Some(version)))
         .await
         .map_err(|err| -> TransactionError {
             match err {
@@ -726,7 +952,7 @@ pub async fn write_commit_entry(
 #[instrument(skip(storage), fields(version = _version, tmp_path = %tmp_commit))]
 pub async fn abort_commit_entry(
     storage: &dyn ObjectStore,
-    _version: i64,
+    _version: Version,
     tmp_commit: &Path,
 ) -> Result<(), TransactionError> {
     storage.delete_with_retries(tmp_commit, 15).await?;
@@ -740,6 +966,41 @@ pub(crate) mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    #[test]
+    fn to_uri_local_paths() {
+        let (url_prefix, path_prefix) = if cfg!(windows) {
+            ("file:///C:/", "C:/")
+        } else {
+            ("file:///", "/")
+        };
+        for (encoded, decoded, relative) in [
+            ("table", "table", "part.parquet"),
+            ("with%20space", "with space", "part.parquet"),
+            ("%E4%B8%AD%E6%96%87", "中文", "part.parquet"),
+            ("literal%2520", "literal%20", "part.parquet"),
+            ("hash%23tag", "hash#tag", "part.parquet"),
+            ("with%20space", "with space", ""),
+            ("with%20space", "with space", "p=a%2Fb/part%20file.parquet"),
+        ] {
+            let root = Url::parse(&format!("{url_prefix}{encoded}/")).unwrap();
+            let location = Path::parse(relative).unwrap();
+            assert_eq!(
+                to_uri(&root, &location),
+                format!("{path_prefix}{decoded}/{relative}")
+            );
+        }
+    }
+
+    #[test]
+    fn to_uri_remote_paths_remain_encoded() {
+        let root = Url::parse("s3://bucket/with%20space/").unwrap();
+        let location = Path::parse("p=a%2Fb/part.parquet").unwrap();
+        assert_eq!(
+            to_uri(&root, &location),
+            "s3://bucket/with%20space/p=a%2Fb/part.parquet"
+        );
+    }
 
     #[test]
     fn test_logstore_config_ctor() {
@@ -765,6 +1026,72 @@ pub(crate) mod tests {
         let location = Url::parse("memory:///table").unwrap();
         let store = logstore_for(&location, StorageConfig::default());
         assert!(store.is_ok());
+    }
+
+    /// Helper to extract the unc_prefix query parameter from a delta-unc URL (test-only).
+    fn test_extract_unc_prefix(url: &Url) -> Option<String> {
+        url.query_pairs()
+            .find(|(key, _)| key == DELTA_UNC_PREFIX_KEY)
+            .map(|(_, value)| value.into_owned())
+    }
+
+    #[test]
+    fn split_unc_url_extracts_server_share_and_relative_url() {
+        let location = Url::parse("file://server/TestShare/basic_partitioned/").unwrap();
+        let (prefix, share_relative) =
+            split_unc_url(&location).expect("UNC URL should be detected");
+        assert_eq!(prefix.to_str().unwrap(), r"\\server\TestShare");
+        assert_eq!(share_relative.scheme(), DELTA_UNC_SCHEME);
+        assert_eq!(share_relative.path(), "/basic_partitioned/");
+        assert_eq!(
+            test_extract_unc_prefix(&share_relative).as_deref(),
+            Some(r"\\server\TestShare")
+        );
+    }
+
+    #[test]
+    fn split_unc_url_keeps_nested_path() {
+        let location = Url::parse("file://server/share/a/b/c").unwrap();
+        let (prefix, share_relative) = split_unc_url(&location).unwrap();
+        assert_eq!(prefix.to_str().unwrap(), r"\\server\share");
+        assert_eq!(share_relative.scheme(), DELTA_UNC_SCHEME);
+        assert_eq!(share_relative.path(), "/a/b/c");
+        assert_eq!(
+            test_extract_unc_prefix(&share_relative).as_deref(),
+            Some(r"\\server\share")
+        );
+    }
+
+    #[test]
+    fn split_unc_url_share_root() {
+        let location = Url::parse("file://server/share/").unwrap();
+        let (prefix, share_relative) = split_unc_url(&location).unwrap();
+        assert_eq!(prefix.to_str().unwrap(), r"\\server\share");
+        assert_eq!(share_relative.scheme(), DELTA_UNC_SCHEME);
+        assert_eq!(share_relative.path(), "/");
+        assert_eq!(
+            test_extract_unc_prefix(&share_relative).as_deref(),
+            Some(r"\\server\share")
+        );
+    }
+
+    #[test]
+    fn split_unc_url_decodes_percent_encoded_share() {
+        let location = Url::parse("file://server/My%20Share/table/").unwrap();
+        let (prefix, _) = split_unc_url(&location).unwrap();
+        assert_eq!(prefix.to_str().unwrap(), r"\\server\My Share");
+    }
+
+    #[test]
+    fn split_unc_url_rejects_non_file_scheme() {
+        let location = Url::parse("s3://bucket/key").unwrap();
+        assert!(split_unc_url(&location).is_none());
+    }
+
+    #[test]
+    fn split_unc_url_rejects_local_file_url() {
+        let location = Url::parse("file:///path/to/table/").unwrap();
+        assert!(split_unc_url(&location).is_none());
     }
 
     #[test]
@@ -805,7 +1132,7 @@ pub(crate) mod tests {
         // delta table (it shouldn't be).
         let payload = PutPayload::from_static(b"test-drivin");
         let _put = store
-            .object_store(None)
+            .object_store()
             .put_opts(
                 &Path::from("_delta_log/_commit_failed.tmp"),
                 payload,
@@ -838,7 +1165,7 @@ pub(crate) mod tests {
         // Save a commit to the transaction log
         let payload = PutPayload::from_static(b"test");
         let _put = store
-            .object_store(None)
+            .object_store()
             .put_opts(
                 &Path::from("_delta_log/00000000000000000000.json"),
                 payload,
@@ -872,7 +1199,7 @@ pub(crate) mod tests {
         // Save a "checkpoint" file to the transaction log directory
         let payload = PutPayload::from_static(b"test");
         let _put = store
-            .object_store(None)
+            .object_store()
             .put_opts(
                 &Path::from("_delta_log/00000000000000000000.checkpoint.parquet"),
                 payload,
@@ -907,7 +1234,7 @@ pub(crate) mod tests {
         let payload = PutPayload::from_static(b"test");
 
         let _put = store
-            .object_store(None)
+            .object_store()
             .put_opts(
                 &Path::from("_delta_log/.00000000000000000000.crc.crc"),
                 payload.clone(),
@@ -917,7 +1244,7 @@ pub(crate) mod tests {
             .expect("Failed to put");
 
         let _put = store
-            .object_store(None)
+            .object_store()
             .put_opts(
                 &Path::from("_delta_log/.00000000000000000000.json.crc"),
                 payload.clone(),
@@ -927,7 +1254,7 @@ pub(crate) mod tests {
             .expect("Failed to put");
 
         let _put = store
-            .object_store(None)
+            .object_store()
             .put_opts(
                 &Path::from("_delta_log/00000000000000000000.crc"),
                 payload.clone(),
@@ -938,7 +1265,7 @@ pub(crate) mod tests {
 
         // Now add a commit
         let _put = store
-            .object_store(None)
+            .object_store()
             .put_opts(
                 &Path::from("_delta_log/00000000000000000000.json"),
                 payload.clone(),
@@ -966,6 +1293,54 @@ pub(crate) mod tests {
             .map_ok(|meta| meta.location)
             .try_collect::<Vec<Path>>()
             .await
+    }
+
+    #[tokio::test]
+    async fn test_get_all_version_should_fail() {
+        use crate::DeltaTable;
+        use crate::protocol::SaveMode;
+        use crate::writer::test_utils::get_delta_schema;
+
+        let table_schema = get_delta_schema();
+
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_columns(table_schema.fields().cloned())
+            .with_save_mode(SaveMode::Ignore)
+            .await
+            .unwrap();
+        assert_eq!(table.version().unwrap_or(999), 0);
+
+        let get_err = get_all_versions_from(table.log_store(), 999).await;
+        assert!(get_err.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_get_all_versions_from_zero() {
+        use crate::DeltaTable;
+        use crate::protocol::SaveMode;
+        use crate::writer::test_utils::get_delta_schema;
+
+        let table_schema = get_delta_schema();
+
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_columns(table_schema.fields().cloned())
+            .with_save_mode(SaveMode::Ignore)
+            .await
+            .unwrap();
+        assert_eq!(table.version().unwrap_or(999), 0);
+
+        // Test with start_version = 0 (should return all versions, which is just version 0 for a new table)
+        let res = get_all_versions_from(table.log_store(), 0).await;
+        assert!(res.is_ok());
+        let (versions, commit_infos) = res.unwrap();
+
+        assert_eq!(versions.len(), 1);
+        assert_eq!(commit_infos.len(), 1);
+
+        assert_eq!(versions[0], 0);
+        assert_eq!(commit_infos[0].operation, Some("CREATE TABLE".to_string()));
     }
 }
 

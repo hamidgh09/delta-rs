@@ -14,6 +14,30 @@ to.
 
 Use `DeltaTable.vacuum` to perform the vacuum operation. Note that to prevent accidental deletion, the function performs a dry-run by default: it will only list the files to be deleted. Pass `dry_run=False` to actually delete files.
 
+The retention window is controlled by the `delta.deletedFileRetentionDuration` table property and defaults to one week. Set it when creating the table:
+
+=== "Python"
+    ``` python
+    from deltalake import write_deltalake, TableProperty
+
+    write_deltalake(
+        "../data/my_table",
+        df,
+        configuration={TableProperty.DELETED_FILE_RETENTION_DURATION: "interval 30 days"},
+    )
+    ```
+
+or change it on an existing table:
+
+=== "Python"
+    ``` python
+    dt.alter.set_table_properties(
+        {TableProperty.DELETED_FILE_RETENTION_DURATION: "interval 30 days"}
+    )
+    ```
+
+The value is an interval string such as `"interval 30 days"`. A longer retention keeps more history available for time travel but uses more storage. Choose a window that is longer than the longest-running job or streaming query against the table: if you run VACUUM while concurrent readers or writers are accessing the table, they may still reference files that VACUUM would then delete, and a streaming query should not stop for longer than this interval.
+
 === "Python"
     ``` python
     >>> dt = DeltaTable("../rust/tests/data/simple_table")
@@ -26,11 +50,12 @@ Use `DeltaTable.vacuum` to perform the vacuum operation. Note that to prevent ac
     ```
 === "Rust"
     ```rust
-    let mut table = open_table("./data/simple_table").await?;
-    let (table, vacuum_metrics) = DeltaOps(table).vacuum().with_dry_run(true).await?;
+    let delta_path = Url::from_directory_path("/rust/tests/data/simple_table").unwrap();
+    let mut table = open_table(delta_path).await?;
+    let (table, vacuum_metrics) = table.vacuum().with_dry_run(true).await?;
     println!("Files deleted: {:?}", vacuum_metrics.files_deleted);
 
-    let (table, vacuum_metrics) = DeltaOps(table).vacuum().with_dry_run(false).await?;
+    let (table, vacuum_metrics) = table.vacuum().with_dry_run(false).await?;
     ```
 
 ## Optimizing tables
@@ -52,6 +77,7 @@ See the section [Small file compaction](./optimize/small-file-compaction-with-op
 
 === "Rust"
     ```rust
-    let mut table = open_table("./data/simple_table").await?;
-    let (table, metrics) = DeltaOps(table).optimize().with_type(OptimizeType::Compact).await?;
+    let delta_path = Url::from_directory_path("./data/simple_table").unwrap();
+    let mut table = open_table(delta_path).await?;
+    let (table, metrics) = table.optimize().with_type(OptimizeType::Compact).await?;
     ```

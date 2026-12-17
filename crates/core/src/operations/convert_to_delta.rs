@@ -1,84 +1,37 @@
 //! Command for converting a Parquet table to a Delta table in place
 // https://github.com/delta-io/delta/blob/1d5dd774111395b0c4dc1a69c94abc169b1c83b6/spark/src/main/scala/org/apache/spark/sql/delta/commands/ConvertToDeltaCommand.scala
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::num::TryFromIntError;
 use std::str::{FromStr, Utf8Error};
 use std::sync::Arc;
 
-use arrow_schema::{
-    ArrowError, DataType as ArrowDataType, Field as ArrowField, Fields, Schema as ArrowSchema,
-    TimeUnit,
-};
+use crate::logstore::parquet_reader::ParquetObjectReader;
+use arrow_schema::{ArrowError, Schema as ArrowSchema};
 use delta_kernel::engine::arrow_conversion::TryIntoKernel as _;
 use delta_kernel::schema::StructType;
 use futures::TryStreamExt;
 use futures::future::{self, BoxFuture};
 use indexmap::IndexMap;
 use itertools::Itertools;
-use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
+use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
 use parquet::errors::ParquetError;
 use percent_encoding::percent_decode_str;
 use tracing::debug;
-use uuid::Uuid;
 
-use super::{CustomExecuteHandler, Operation};
-use crate::kernel::transaction::CommitProperties;
-use crate::logstore::StorageConfig;
+use crate::kernel::schema::cast::normalize_for_delta;
+use crate::kernel::transaction::{CommitBuilder, CommitProperties};
+use crate::logstore::{StorageConfig, with_operation};
 use crate::operations::get_num_idx_cols_and_stats_columns;
 use crate::{
     DeltaResult, DeltaTable, DeltaTableError, NULL_PARTITION_VALUE_DATA_PATH, ObjectStoreError,
     kernel::{Add, DataType, StructField, scalars::ScalarExt},
     logstore::{LogStore, LogStoreRef},
     operations::create::CreateBuilder,
-    protocol::SaveMode,
+    protocol::{DeltaOperation, SaveMode},
     table::builder::ensure_table_uri,
     table::config::TableProperty,
     writer::stats::stats_from_parquet_metadata,
 };
-
-fn convert_timestamps_to_microseconds(schema: ArrowSchema) -> Result<ArrowSchema, ArrowError> {
-    let mut converted_fields = Vec::with_capacity(schema.fields().len());
-
-    for field in schema.fields() {
-        converted_fields.push(convert_field_timestamps(field)?);
-    }
-
-    Ok(ArrowSchema::new(converted_fields))
-}
-
-/// Recursively convert timestamp fields to microseconds
-fn convert_field_timestamps(field: &ArrowField) -> Result<ArrowField, ArrowError> {
-    let converted_data_type = match field.data_type() {
-        ArrowDataType::Timestamp(TimeUnit::Nanosecond, tz)
-        | ArrowDataType::Timestamp(TimeUnit::Millisecond, tz)
-        | ArrowDataType::Timestamp(TimeUnit::Second, tz) => {
-            Some(ArrowDataType::Timestamp(TimeUnit::Microsecond, tz.clone()))
-        }
-        // Recursively handle nested structures
-        ArrowDataType::Struct(fields) => {
-            let converted_fields = fields
-                .iter()
-                .map(|field| convert_field_timestamps(field))
-                .collect::<Result<Vec<ArrowField>, ArrowError>>()?;
-            Some(ArrowDataType::Struct(Fields::from(converted_fields)))
-        }
-        // Handle lists that might contain timestamps
-        ArrowDataType::List(field_ref) => {
-            let converted_field = convert_field_timestamps(field_ref)?;
-            Some(ArrowDataType::List(Arc::new(converted_field)))
-        }
-        _ => None,
-    };
-
-    if let Some(data_type) = converted_data_type {
-        Ok(
-            ArrowField::new(field.name(), data_type, field.is_nullable())
-                .with_metadata(field.metadata().clone()),
-        )
-    } else {
-        Ok(field.clone())
-    }
-}
 
 /// Error converting a Parquet table to a Delta table
 #[derive(Debug, thiserror::Error)]
@@ -103,6 +56,14 @@ enum Error {
     MissingPartitionSchema,
     #[error("Partition column provided by the user does not exist in the parquet files")]
     PartitionColumnNotExist,
+    #[error(
+        "Expected {expected} partition directories in the path of {path} for the directory partition strategy, found {found}"
+    )]
+    PartitionDepthMismatch {
+        expected: usize,
+        found: usize,
+        path: String,
+    },
     #[error("The given location is already a delta table location")]
     DeltaTableAlready,
     #[error("Location must be provided to convert a Parquet table to a Delta table")]
@@ -126,13 +87,15 @@ impl From<Error> for DeltaTableError {
 }
 
 /// The partition strategy used by the Parquet table
-/// Currently only hive-partitioning is supported for Parquet paths
 #[non_exhaustive]
 #[derive(Default)]
 pub enum PartitionStrategy {
-    /// Hive-partitioning
+    /// Hive-partitioning: every directory in a file path is named `column=value`
     #[default]
     Hive,
+    /// Directory-partitioning: every directory in a file path is a bare value, mapped in order
+    /// onto the partition schema (`2020/01/part-0.parquet` with partition columns `year`, `month`)
+    Directory,
 }
 
 impl FromStr for PartitionStrategy {
@@ -141,6 +104,7 @@ impl FromStr for PartitionStrategy {
     fn from_str(s: &str) -> DeltaResult<Self> {
         match s.to_ascii_lowercase().as_str() {
             "hive" => Ok(PartitionStrategy::Hive),
+            "directory" => Ok(PartitionStrategy::Directory),
             _ => Err(DeltaTableError::Generic(format!(
                 "Invalid partition strategy provided {s}"
             ))),
@@ -153,15 +117,15 @@ pub struct ConvertToDeltaBuilder {
     log_store: Option<LogStoreRef>,
     location: Option<String>,
     storage_options: Option<HashMap<String, String>>,
-    partition_schema: HashMap<String, StructField>,
+    partition_schema: IndexMap<String, StructField>,
     partition_strategy: PartitionStrategy,
     mode: SaveMode,
     name: Option<String>,
     comment: Option<String>,
     configuration: HashMap<String, Option<String>>,
+    collect_stats: bool,
     /// Additional information to add to the commit
     commit_properties: CommitProperties,
-    custom_execute_handler: Option<Arc<dyn CustomExecuteHandler>>,
 }
 
 impl Default for ConvertToDeltaBuilder {
@@ -170,14 +134,11 @@ impl Default for ConvertToDeltaBuilder {
     }
 }
 
-impl super::Operation for ConvertToDeltaBuilder {
+impl ConvertToDeltaBuilder {
     fn log_store(&self) -> &LogStoreRef {
         self.log_store
             .as_ref()
             .expect("Log store should be available at this stage.")
-    }
-    fn get_custom_execute_handler(&self) -> Option<Arc<dyn CustomExecuteHandler>> {
-        self.custom_execute_handler.clone()
     }
 }
 
@@ -194,8 +155,8 @@ impl ConvertToDeltaBuilder {
             name: None,
             comment: None,
             configuration: Default::default(),
+            collect_stats: true,
             commit_properties: CommitProperties::default(),
-            custom_execute_handler: None,
         }
     }
 
@@ -226,6 +187,9 @@ impl ConvertToDeltaBuilder {
     }
 
     /// Specify the partition schema of the Parquet table
+    ///
+    /// With [`PartitionStrategy::Directory`], the fields are mapped in order onto the directories
+    /// of each file path
     pub fn with_partition_schema(
         mut self,
         partition_schema: impl IntoIterator<Item = StructField>,
@@ -238,7 +202,6 @@ impl ConvertToDeltaBuilder {
     }
 
     /// Specify the partition strategy of the Parquet table
-    /// Currently only hive-partitioning is supported for Parquet paths
     pub fn with_partition_strategy(mut self, strategy: PartitionStrategy) -> Self {
         self.partition_strategy = strategy;
         self
@@ -285,20 +248,20 @@ impl ConvertToDeltaBuilder {
         self
     }
 
+    /// Skip reading file statistics from the Parquet footers
+    pub fn without_stats(mut self) -> Self {
+        self.collect_stats = false;
+        self
+    }
+
     /// Additional metadata to be added to commit info
     pub fn with_commit_properties(mut self, commit_properties: CommitProperties) -> Self {
         self.commit_properties = commit_properties;
         self
     }
 
-    /// Set a custom execute handler, for pre and post execution
-    pub fn with_custom_execute_handler(mut self, handler: Arc<dyn CustomExecuteHandler>) -> Self {
-        self.custom_execute_handler = Some(handler);
-        self
-    }
-
     /// Consume self into CreateBuilder with corresponding add actions, schemas and operation meta
-    async fn into_create_builder(mut self) -> Result<(CreateBuilder, Uuid), Error> {
+    async fn into_create_builder(mut self) -> Result<PreparedConversion, Error> {
         // Use the specified log store. If a log store is not provided, create a new store from the specified path.
         // Return an error if neither log store nor path is provided
         self.log_store = if let Some(log_store) = self.log_store {
@@ -315,9 +278,6 @@ impl ConvertToDeltaBuilder {
             return Err(Error::MissingLocation);
         };
 
-        let operation_id = self.get_operation_id();
-        self.pre_execute(operation_id).await?;
-
         // Return an error if the location is already a Delta table location
         if self.log_store().is_delta_table_location().await? {
             return Err(Error::DeltaTableAlready);
@@ -328,7 +288,7 @@ impl ConvertToDeltaBuilder {
         );
 
         // Get all the parquet files in the location
-        let object_store = self.log_store().object_store(None);
+        let object_store = self.log_store().object_store();
         let mut files = Vec::new();
         object_store
             .list(None)
@@ -349,11 +309,9 @@ impl ConvertToDeltaBuilder {
         let mut arrow_schemas = Vec::new();
         let mut actions = Vec::new();
         // partition columns that were defined by caller and are expected to apply on this table
-        let mut expected_partitions: HashMap<String, StructField> = self.partition_schema.clone();
-        // A HashSet of all unique partition columns in a Parquet table
-        let mut partition_columns = HashSet::new();
-        // A vector of StructField of all unique partition columns in a Parquet table
-        let mut partition_schema_fields = HashMap::new();
+        let mut expected_partitions: IndexMap<String, StructField> = self.partition_schema.clone();
+        // The schema of all unique partition columns in a Parquet table, in the order they were first seen
+        let mut partition_schema_fields: IndexMap<String, StructField> = IndexMap::new();
 
         // Obtain settings on which columns to skip collecting stats on if any
         let (num_indexed_cols, stats_columns) =
@@ -363,46 +321,43 @@ impl ConvertToDeltaBuilder {
             // A HashMap from partition column to value for this parquet file only
             let mut partition_values = HashMap::new();
             let location = file.location.clone().to_string();
-            let mut iter = location.split('/').peekable();
-            let mut subpath = iter.next();
+            // Every path segment but the last one (the file name) is a partition directory
+            let segments: Vec<&str> = location.split('/').collect();
+            let directories = &segments[..segments.len() - 1];
 
-            // Get partitions from subpaths. Skip the last subpath
-            while iter.peek().is_some() {
-                let curr_path = subpath.unwrap();
-                let (key, value) = curr_path
-                    .split_once('=')
-                    .ok_or(Error::MissingPartitionSchema)?;
+            if matches!(self.partition_strategy, PartitionStrategy::Directory)
+                && directories.len() != self.partition_schema.len()
+            {
+                return Err(Error::PartitionDepthMismatch {
+                    expected: self.partition_schema.len(),
+                    found: directories.len(),
+                    path: location,
+                });
+            }
 
-                if partition_columns.insert(key.to_string()) {
-                    if let Some(schema) = expected_partitions.remove(key) {
-                        partition_schema_fields.insert(key.to_string(), schema);
-                    } else {
-                        // Return an error if the schema of a partition column is not provided by user
-                        return Err(Error::MissingPartitionSchema);
+            for (position, directory) in directories.iter().enumerate() {
+                let (key, value) = match self.partition_strategy {
+                    PartitionStrategy::Hive => directory
+                        .split_once('=')
+                        .ok_or(Error::MissingPartitionSchema)?,
+                    PartitionStrategy::Directory => {
+                        // Safety: the number of directories was checked against the partition schema above
+                        let (key, _) = self.partition_schema.get_index(position).unwrap();
+                        (key.as_str(), *directory)
                     }
+                };
+
+                if !partition_schema_fields.contains_key(key) {
+                    // Return an error if the schema of a partition column is not provided by user
+                    let schema = expected_partitions
+                        .shift_remove(key)
+                        .ok_or(Error::MissingPartitionSchema)?;
+                    partition_schema_fields.insert(key.to_string(), schema);
                 }
 
                 // Safety: we just checked that the key is present in the map
                 let field = partition_schema_fields.get(key).unwrap();
-                let scalar = if value == NULL_PARTITION_VALUE_DATA_PATH {
-                    Ok(delta_kernel::expressions::Scalar::Null(
-                        field.data_type().clone(),
-                    ))
-                } else {
-                    let decoded = percent_decode_str(value).decode_utf8()?;
-                    match field.data_type() {
-                        DataType::Primitive(p) => p.parse_scalar(decoded.as_ref()),
-                        _ => Err(delta_kernel::Error::Generic(format!(
-                            "Expected primitive type, found: {:?}",
-                            field.data_type()
-                        ))),
-                    }
-                }
-                .map_err(|_| Error::MissingPartitionSchema)?;
-
-                partition_values.insert(key.to_string(), scalar);
-
-                subpath = iter.next();
+                partition_values.insert(key.to_string(), parse_partition_value(field, value)?);
             }
 
             let object_reader =
@@ -411,17 +366,19 @@ impl ConvertToDeltaBuilder {
 
             let batch_builder = ParquetRecordBatchStreamBuilder::new(object_reader).await?;
 
-            // Fetch the stats
-            let parquet_metadata = batch_builder.metadata();
-            let stats = stats_from_parquet_metadata(
-                &IndexMap::from_iter(partition_values.clone().into_iter()),
-                parquet_metadata.as_ref(),
-                num_indexed_cols,
-                &stats_columns,
-            )
-            .map_err(|e| Error::DeltaTable(e.into()))?;
-            let stats_string =
-                serde_json::to_string(&stats).map_err(|e| Error::DeltaTable(e.into()))?;
+            let stats_string = if self.collect_stats {
+                let parquet_metadata = batch_builder.metadata();
+                let stats = stats_from_parquet_metadata(
+                    &IndexMap::from_iter(partition_values.clone()),
+                    parquet_metadata.as_ref(),
+                    num_indexed_cols,
+                    &stats_columns,
+                )
+                .map_err(|e| Error::DeltaTable(e.into()))?;
+                Some(serde_json::to_string(&stats).map_err(|e| Error::DeltaTable(e.into()))?)
+            } else {
+                None
+            };
 
             actions.push(
                 Add {
@@ -444,7 +401,7 @@ impl ConvertToDeltaBuilder {
                         .collect(),
                     modification_time: file.last_modified.timestamp_millis(),
                     data_change: true,
-                    stats: Some(stats_string),
+                    stats: stats_string,
                     ..Default::default()
                 }
                 .into(),
@@ -466,29 +423,69 @@ impl ConvertToDeltaBuilder {
         // Merge parquet file schemas
         // This step is needed because timestamp will not be preserved when copying files in S3. We can't use the schema of the latest parquet file as Delta table's schema
         let merged_schema = ArrowSchema::try_merge(arrow_schemas)?;
-        let converted_schema = convert_timestamps_to_microseconds(merged_schema)?;
-        let schema: StructType = (&converted_schema).try_into_kernel()?;
+        let converted_schema = normalize_for_delta(&Arc::new(merged_schema));
+        let schema: StructType = converted_schema.as_ref().try_into_kernel()?;
 
         let mut schema_fields = schema.fields().collect_vec();
         schema_fields.append(&mut partition_schema_fields.values().collect::<Vec<_>>());
+
+        let operation = DeltaOperation::Convert {
+            num_files: i64::try_from(actions.len())?,
+            partition_by: partition_schema_fields.keys().cloned().collect(),
+            collect_stats: self.collect_stats,
+        };
 
         // Generate CreateBuilder with corresponding add actions, schemas and operation meta
         let mut builder = CreateBuilder::new()
             .with_log_store(self.log_store().clone())
             .with_columns(schema_fields.into_iter().cloned())
-            .with_partition_columns(partition_columns.into_iter())
+            .with_partition_columns(partition_schema_fields.keys().cloned())
             .with_actions(actions)
             .with_save_mode(self.mode)
-            .with_configuration(self.configuration)
-            .with_commit_properties(self.commit_properties);
+            .with_configuration(self.configuration);
         if let Some(name) = self.name {
             builder = builder.with_table_name(name);
         }
         if let Some(comment) = self.comment {
             builder = builder.with_comment(comment);
         }
-        Ok((builder, operation_id))
+        Ok(PreparedConversion {
+            builder,
+            operation,
+            commit_properties: self.commit_properties,
+        })
     }
+}
+
+/// Everything needed to commit a conversion, prepared from a [`ConvertToDeltaBuilder`]
+struct PreparedConversion {
+    /// Builds the protocol, metadata and add actions of the new table using CreateBuilder
+    builder: CreateBuilder,
+    /// The `CONVERT` operation written to the commit log
+    operation: DeltaOperation,
+    /// Additional information to add to the commit
+    commit_properties: CommitProperties,
+}
+
+/// Parse the value of a partition directory into a scalar of the partition column's type
+fn parse_partition_value(
+    field: &StructField,
+    value: &str,
+) -> Result<delta_kernel::expressions::Scalar, Error> {
+    if value == NULL_PARTITION_VALUE_DATA_PATH {
+        return Ok(delta_kernel::expressions::Scalar::Null(
+            field.data_type().clone(),
+        ));
+    }
+    let decoded = percent_decode_str(value).decode_utf8()?;
+    match field.data_type() {
+        DataType::Primitive(p) => p.parse_scalar(decoded.as_ref()),
+        _ => Err(delta_kernel::KernelError::Generic(format!(
+            "Expected primitive type, found: {:?}",
+            field.data_type()
+        ))),
+    }
+    .map_err(|_| Error::MissingPartitionSchema)
 }
 
 impl std::future::IntoFuture for ConvertToDeltaBuilder {
@@ -499,19 +496,29 @@ impl std::future::IntoFuture for ConvertToDeltaBuilder {
         let this = self;
 
         Box::pin(async move {
-            let handler = this.custom_execute_handler.clone();
-            let (builder, operation_id) = this
+            let prepared = this
                 .into_create_builder()
                 .await
                 .map_err(DeltaTableError::from)?;
+            let PreparedConversion {
+                builder,
+                operation,
+                commit_properties,
+            } = prepared;
 
-            if let Some(handler) = handler {
-                handler
-                    .post_execute(builder.log_store(), operation_id)
-                    .await?;
-            }
+            // Reuse the create builder to assemble the protocol, metadata and add actions
+            let (mut table, actions, _) = builder.into_table_and_actions().await?;
 
-            let table = builder.await?;
+            let parent = table.log_store();
+            let version = with_operation(&parent, |log_store| async move {
+                Ok(CommitBuilder::from(commit_properties)
+                    .with_actions(actions)
+                    .build(None, log_store, operation)
+                    .await?
+                    .version())
+            })
+            .await?;
+            table.load_version(version).await?;
             Ok(table)
         })
     }
@@ -531,13 +538,38 @@ mod tests {
     use std::fs::File;
     use tempfile::tempdir;
 
+    use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, TimeUnit};
+
     use super::*;
-    use crate::kernel::{DataType, PrimitiveType};
+    use crate::kernel::{DataType, PrimitiveType, Version};
     use crate::open_table;
     use crate::test_utils::file_paths_from;
 
     fn schema_field(key: &str, primitive: PrimitiveType, nullable: bool) -> StructField {
         StructField::new(key.to_string(), DataType::Primitive(primitive), nullable)
+    }
+
+    // Write one-row Parquet files with an `id` column at the given paths under `root`
+    fn write_parquet_files(root: &std::path::Path, relative_paths: &[&str]) {
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "id",
+            ArrowDataType::Int32,
+            true,
+        )]));
+        for (id, relative_path) in relative_paths.iter().enumerate() {
+            let path = root.join(relative_path);
+            fs::create_dir_all(path.parent().unwrap()).expect("Failed to create directories");
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int32Array::from(vec![id as i32]))],
+            )
+            .expect("Failed to create record batch");
+            let file = File::create(&path).expect("Failed to create parquet file");
+            let mut writer = ArrowWriter::try_new(file, schema.clone(), None)
+                .expect("Failed to create parquet writer");
+            writer.write(&batch).expect("Failed to write batch");
+            writer.close().expect("Failed to close writer");
+        }
     }
 
     // Copy all Parquet files in the source location to a temp dir (with Delta log removed)
@@ -626,7 +658,7 @@ mod tests {
         table: DeltaTable,
         // Test data location in the repo
         test_data_from: &str,
-        expected_version: i64,
+        expected_version: Version,
         expected_paths: Vec<String>,
         expected_schema: Vec<StructField>,
         expected_partition_values: &[(String, Scalar)],
@@ -1016,161 +1048,175 @@ mod tests {
     }
 
     #[test]
-    fn test_convert_timestamps_to_microseconds_no_change() {
-        let schema = ArrowSchema::new(vec![
-            ArrowField::new("id", ArrowDataType::Int32, false),
-            ArrowField::new("name", ArrowDataType::Utf8, true),
-            ArrowField::new(
-                "timestamp_micro",
-                ArrowDataType::Timestamp(TimeUnit::Microsecond, None),
-                true,
-            ),
-        ]);
+    fn test_partition_strategy_from_str() {
+        assert!(matches!(
+            "hive".parse::<PartitionStrategy>(),
+            Ok(PartitionStrategy::Hive)
+        ));
+        assert!(matches!(
+            "Directory".parse::<PartitionStrategy>(),
+            Ok(PartitionStrategy::Directory)
+        ));
+        assert!("snowflake".parse::<PartitionStrategy>().is_err());
+    }
 
-        let result = convert_timestamps_to_microseconds(schema.clone()).unwrap();
+    #[tokio::test]
+    async fn test_convert_writes_convert_operation() {
+        let temp_dir = tempdir().expect("Failed to create temp directory");
+        write_parquet_files(
+            temp_dir.path(),
+            &["year=2020/part-0.parquet", "year=2021/part-1.parquet"],
+        );
 
-        // Should return the same schema instance when no conversion needed
-        assert_eq!(result.fields().len(), 3);
-        assert_eq!(result.field(0).data_type(), &ArrowDataType::Int32);
-        assert_eq!(result.field(1).data_type(), &ArrowDataType::Utf8);
+        let table = ConvertToDeltaBuilder::new()
+            .with_location(temp_dir.path().to_str().unwrap())
+            .with_partition_schema(vec![schema_field("year", PrimitiveType::Integer, true)])
+            .await
+            .expect("Failed to convert to Delta table");
+
+        let commit_info = table
+            .last_commit()
+            .await
+            .expect("The commit log should hold one entry");
+
+        assert_eq!(commit_info.operation.as_deref(), Some("CONVERT"));
+
+        let parameters = commit_info
+            .operation_parameters
+            .expect("The commit should record operation parameters");
+        // Every operation parameter is stored as a string in the commit log
         assert_eq!(
-            result.field(2).data_type(),
-            &ArrowDataType::Timestamp(TimeUnit::Microsecond, None)
+            parameters,
+            HashMap::from([
+                ("numFiles".to_string(), "2".into()),
+                ("partitionBy".to_string(), r#"["year"]"#.into()),
+                ("collectStats".to_string(), "true".into()),
+            ])
         );
     }
 
-    #[test]
-    fn test_convert_timestamps_to_microseconds_conversions() {
-        let inner_struct = ArrowDataType::Struct(Fields::from(vec![
-            ArrowField::new(
-                "ts_nano",
-                ArrowDataType::Timestamp(TimeUnit::Nanosecond, None),
-                true,
-            ),
-            ArrowField::new(
-                "ts_milli",
-                ArrowDataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
-                true,
-            ),
-            ArrowField::new("value", ArrowDataType::Int32, false),
-        ]));
+    #[tokio::test]
+    async fn test_convert_without_stats() {
+        let temp_dir = tempdir().expect("Failed to create temp directory");
+        write_parquet_files(temp_dir.path(), &["part-0.parquet"]);
 
-        let list_element = ArrowField::new(
-            "element",
-            ArrowDataType::Timestamp(TimeUnit::Second, Some("UTC".into())),
-            true,
-        );
-        let list_type = ArrowDataType::List(Arc::new(list_element));
+        let table = ConvertToDeltaBuilder::new()
+            .with_location(temp_dir.path().to_str().unwrap())
+            .without_stats()
+            .await
+            .expect("Failed to convert to Delta table");
 
-        let schema = ArrowSchema::new(vec![
-            ArrowField::new(
-                "ts_nano",
-                ArrowDataType::Timestamp(TimeUnit::Nanosecond, None),
-                true,
-            ),
-            ArrowField::new(
-                "ts_milli",
-                ArrowDataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
-                true,
-            ),
-            ArrowField::new(
-                "ts_sec",
-                ArrowDataType::Timestamp(TimeUnit::Second, Some("UTC".into())),
-                true,
-            ),
-            ArrowField::new(
-                "ts_micro",
-                ArrowDataType::Timestamp(TimeUnit::Microsecond, None),
-                true,
-            ),
-            ArrowField::new("nested_struct", inner_struct, true),
-            ArrowField::new("timestamp_list", list_type, true),
-            ArrowField::new("regular_field", ArrowDataType::Utf8, true),
-        ]);
-
-        let result = convert_timestamps_to_microseconds(schema).unwrap();
-
+        let commit_info = table
+            .last_commit()
+            .await
+            .expect("The commit log should hold one entry");
+        let parameters = commit_info
+            .operation_parameters
+            .expect("The commit should record operation parameters");
         assert_eq!(
-            result.field(0).data_type(),
-            &ArrowDataType::Timestamp(TimeUnit::Microsecond, None)
-        );
-        assert_eq!(
-            result.field(1).data_type(),
-            &ArrowDataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
-        );
-        assert_eq!(
-            result.field(2).data_type(),
-            &ArrowDataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
-        );
-        assert_eq!(
-            result.field(3).data_type(),
-            &ArrowDataType::Timestamp(TimeUnit::Microsecond, None)
+            parameters,
+            HashMap::from([
+                ("numFiles".to_string(), "1".into()),
+                ("partitionBy".to_string(), "[]".into()),
+                ("collectStats".to_string(), "false".into()),
+            ])
         );
 
-        if let ArrowDataType::Struct(fields) = result.field(4).data_type() {
-            assert_eq!(
-                fields[0].data_type(),
-                &ArrowDataType::Timestamp(TimeUnit::Microsecond, None)
-            );
-            assert_eq!(
-                fields[1].data_type(),
-                &ArrowDataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
-            );
-            assert_eq!(fields[2].data_type(), &ArrowDataType::Int32);
-        } else {
-            panic!("Expected struct type");
-        }
-
-        if let ArrowDataType::List(element) = result.field(5).data_type() {
-            assert_eq!(
-                element.data_type(),
-                &ArrowDataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
-            );
-        } else {
-            panic!("Expected list type");
-        }
-
-        assert_eq!(result.field(6).data_type(), &ArrowDataType::Utf8);
+        // The converted file carries no statistics
+        let files: Vec<_> = table
+            .snapshot()
+            .expect("The table should hold a snapshot")
+            .snapshot()
+            .file_views(&table.log_store(), None)
+            .try_collect()
+            .await
+            .expect("Failed to read the file views");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].num_records(), None);
     }
 
-    #[test]
-    fn test_convert_field_timestamps_no_conversion() {
-        let field = ArrowField::new("test", ArrowDataType::Int32, false);
-        let result = convert_field_timestamps(&field).unwrap();
-        assert_eq!(
-            result.data_type(),
-            &ArrowDataType::Int32,
-            "Should return original field for non-timestamp fields"
+    #[tokio::test]
+    async fn test_convert_to_delta_directory_partitioning() {
+        let temp_dir = tempdir().expect("Failed to create temp directory");
+        write_parquet_files(
+            temp_dir.path(),
+            &["2020/1/part-0.parquet", "2021/12/part-1.parquet"],
         );
 
-        let micro_field = ArrowField::new(
-            "test",
-            ArrowDataType::Timestamp(TimeUnit::Microsecond, None),
-            true,
-        );
-        let result = convert_field_timestamps(&micro_field).unwrap();
+        let table = ConvertToDeltaBuilder::new()
+            .with_location(temp_dir.path().to_str().unwrap())
+            .with_partition_schema(vec![
+                schema_field("year", PrimitiveType::Integer, true),
+                schema_field("month", PrimitiveType::Integer, true),
+            ])
+            .with_partition_strategy(PartitionStrategy::Directory)
+            .await
+            .expect("Failed to convert to Delta table");
+
+        // The partition columns keep the order of the directories
         assert_eq!(
-            result.data_type(),
-            &ArrowDataType::Timestamp(TimeUnit::Microsecond, None),
-            "Should return original field for already-microsecond timestamps"
+            table.snapshot().unwrap().metadata().partition_columns(),
+            &["year".to_string(), "month".to_string()]
+        );
+        assert_delta_table(
+            table,
+            "directory partitioning",
+            0,
+            vec![
+                "2020/1/part-0.parquet".to_string(),
+                "2021/12/part-1.parquet".to_string(),
+            ],
+            vec![
+                schema_field("id", PrimitiveType::Integer, true),
+                schema_field("month", PrimitiveType::Integer, true),
+                schema_field("year", PrimitiveType::Integer, true),
+            ],
+            &[
+                ("month".to_string(), Scalar::Integer(1)),
+                ("month".to_string(), Scalar::Integer(12)),
+                ("year".to_string(), Scalar::Integer(2020)),
+                ("year".to_string(), Scalar::Integer(2021)),
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_convert_to_delta_directory_partitioning_depth_mismatch() {
+        let temp_dir = tempdir().expect("Failed to create temp directory");
+        write_parquet_files(
+            temp_dir.path(),
+            &["2020/1/part-0.parquet", "2021/part-1.parquet"],
+        );
+
+        let err = ConvertToDeltaBuilder::new()
+            .with_location(temp_dir.path().to_str().unwrap())
+            .with_partition_schema(vec![
+                schema_field("year", PrimitiveType::Integer, true),
+                schema_field("month", PrimitiveType::Integer, true),
+            ])
+            .with_partition_strategy(PartitionStrategy::Directory)
+            .await
+            .expect_err(
+                "A file with fewer partition directories than partition columns. Should error",
+            );
+        assert!(
+            err.to_string()
+                .contains("Expected 2 partition directories in the path of 2021/part-1.parquet"),
+            "{err}"
         );
     }
 
-    #[test]
-    fn test_convert_field_timestamps_with_conversion() {
-        let field = ArrowField::new(
-            "test",
-            ArrowDataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
-            true,
-        );
-        let result = convert_field_timestamps(&field).unwrap();
+    #[tokio::test]
+    async fn test_convert_to_delta_directory_partitioning_missing_schema() {
+        let temp_dir = tempdir().expect("Failed to create temp directory");
+        write_parquet_files(temp_dir.path(), &["2020/part-0.parquet"]);
 
-        assert_eq!(result.name(), "test");
-        assert_eq!(
-            result.data_type(),
-            &ArrowDataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
-        );
-        assert_eq!(result.is_nullable(), true);
+        let _table = ConvertToDeltaBuilder::new()
+            .with_location(temp_dir.path().to_str().unwrap())
+            .with_partition_strategy(PartitionStrategy::Directory)
+            .await
+            .expect_err("The schema of a partition column is not provided by user. Should error");
     }
 
     #[tokio::test]
@@ -1188,7 +1234,7 @@ mod tests {
             ),
             ArrowField::new(
                 "timestamp_nano",
-                ArrowDataType::Timestamp(TimeUnit::Nanosecond, None),
+                ArrowDataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
                 true,
             ),
             ArrowField::new(
@@ -1210,11 +1256,14 @@ mod tests {
                     ])
                     .with_timezone("UTC"),
                 ),
-                Arc::new(arrow::array::TimestampNanosecondArray::from(vec![
-                    Some(1609459200000000000),
-                    Some(1609545600000000000),
-                    Some(1609632000000000000),
-                ])),
+                Arc::new(
+                    arrow::array::TimestampNanosecondArray::from(vec![
+                        Some(1609459200000000000),
+                        Some(1609545600000000000),
+                        Some(1609632000000000000),
+                    ])
+                    .with_timezone("UTC"),
+                ),
                 Arc::new(
                     arrow::array::TimestampMicrosecondArray::from(vec![
                         Some(1609459200000000),
@@ -1241,6 +1290,22 @@ mod tests {
 
         assert_eq!(state.version(), 0);
 
+        #[cfg(not(feature = "nanosecond-timestamps"))]
+        fn maybe_nano(_dtype: &DataType) -> bool {
+            false
+        }
+
+        #[cfg(feature = "nanosecond-timestamps")]
+        fn maybe_nano(dtype: &DataType) -> bool {
+            matches!(
+                dtype,
+                crate::kernel::DataType::Primitive(crate::kernel::PrimitiveType::TimestampNanos)
+                    | crate::kernel::DataType::Primitive(
+                        crate::kernel::PrimitiveType::TimestampNanosNtz
+                    )
+            )
+        }
+
         let delta_schema = state.schema();
         let fields: Vec<_> = delta_schema.fields().collect();
         let timestamp_fields: Vec<_> = fields
@@ -1252,7 +1317,7 @@ mod tests {
                         | crate::kernel::DataType::Primitive(
                             crate::kernel::PrimitiveType::TimestampNtz
                         )
-                )
+                ) || maybe_nano(f.data_type())
             })
             .collect();
 
